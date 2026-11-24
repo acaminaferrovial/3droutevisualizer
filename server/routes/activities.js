@@ -3,6 +3,8 @@ import multer from 'multer';
 import Activity from '../models/Activity.js';
 import Gear from '../models/Gear.js';
 import { parseGPX } from '../utils/gpxParser.js';
+import { parseActivityFileBuffer, importHistoryFiles, importGarminFolderFiles } from '../utils/stravaImporter.js';
+import { computeFileHash, extractStartCoordFromGeojson, findDuplicateActivity } from '../utils/deduplicator.js';
 import { seedInitialActivities } from '../utils/seedData.js';
 import { requireAuth } from '../middleware/auth.js';
 import { SECURITY_CONFIG, buildOwnershipFilter } from '../config/security.js';
@@ -17,6 +19,11 @@ router.use(requireAuth);
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024 }
+});
+
+const historyUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 150 * 1024 * 1024, files: 100 }
 });
 
 /**
@@ -212,22 +219,93 @@ router.get('/:id', async (req, res) => {
 });
 
 /**
+ * POST /api/activities/import-history
+ * Importación masiva del archivo .zip oficial de Strava (con su activities.csv cerrado)
+ * y detección estricta anti-duplicados (0 duplicados contra rutas ya existentes de Strava o Garmin).
+ */
+router.post('/import-history', historyUpload.array('historyFiles', 5), async (req, res) => {
+  try {
+    const files = req.files || [];
+    if (files.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Selecciona el archivo .zip de exportación de Strava.'
+      });
+    }
+
+    const summary = await importHistoryFiles(req.user._id, files);
+    res.status(200).json({
+      success: true,
+      summary
+    });
+  } catch (err) {
+    console.error('Error importando historial:', err);
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * POST /api/activities/sync-garmin-folder
+ * Sincroniza múltiples archivos .fit / .fit.gz leídos desde la carpeta raíz o Activities del Garmin Edge 1040 en el PC
+ */
+router.post('/sync-garmin-folder', historyUpload.array('garminFiles', 100), async (req, res) => {
+  try {
+    const files = req.files || [];
+    if (files.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'No se recibieron archivos .fit de Garmin para sincronizar.'
+      });
+    }
+
+    const summary = await importGarminFolderFiles(req.user._id, files);
+    res.status(200).json({
+      success: true,
+      summary
+    });
+  } catch (err) {
+    console.error('Error sincronizando carpeta Garmin:', err);
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+/**
  * POST /api/activities/upload-gpx
- * Subida y parseo automático de archivo GPX para el usuario autenticado
+ * Subida y parseo automático de archivo GPX o FIT (Garmin) para el usuario autenticado con control anti-duplicados
  */
 router.post('/upload-gpx', upload.single('gpxFile'), async (req, res) => {
   try {
     if (!req.file) {
-      return res.status(400).json({ success: false, error: 'No se ha adjuntado ningún archivo GPX' });
+      return res.status(400).json({ success: false, error: 'No se ha adjuntado ningún archivo GPX o FIT' });
     }
 
-    const gpxString = req.file.buffer.toString('utf-8');
-    const parsedData = parseGPX(gpxString, {
-      title: req.body.title || req.file.originalname.replace(/\.[^/.]+$/, ''),
+    const fileHash = computeFileHash(req.file.buffer);
+    const parsedData = await parseActivityFileBuffer(req.file.buffer, req.file.originalname, {
+      title: req.body.title || req.file.originalname.replace(/\.(gpx|fit)(\.gz)?$/i, ''),
       type: req.body.type
     });
 
+    if (parsedData?.skippedNonCycling) {
+      return res.status(400).json({
+        success: false,
+        error: 'Este archivo corresponde a una actividad que no es ciclismo muscular.'
+      });
+    }
+
     parsedData.userId = req.user._id;
+    parsedData.fileHash = fileHash;
+    parsedData.source = req.file.originalname.toLowerCase().includes('.fit') ? 'garmin' : 'manual';
+    parsedData.startCoord = parsedData.startCoord || extractStartCoordFromGeojson(parsedData.geojson);
+
+    const dupCheck = await findDuplicateActivity(req.user._id, parsedData);
+    if (dupCheck.isDuplicate) {
+      return res.status(409).json({
+        success: false,
+        duplicate: true,
+        error: `Ruta duplicada detectada: ya existe "${dupCheck.matchedTitle}" (${dupCheck.reason}). No se ha vuelto a guardar.`
+      });
+    }
+
     if (req.body.description) parsedData.description = req.body.description;
     if (req.body.gearId) {
       const gearDoc = await Gear.findOne({ _id: req.body.gearId, userId: req.user._id }).lean().catch(() => null);
@@ -245,11 +323,11 @@ router.post('/upload-gpx', upload.single('gpxFile'), async (req, res) => {
 
     res.status(201).json({
       success: true,
-      message: 'Ruta GPX guardada con éxito',
+      message: 'Ruta guardada con éxito',
       activity
     });
   } catch (err) {
-    console.error('Error procesando GPX:', err);
+    console.error('Error procesando archivo de ruta:', err);
     res.status(400).json({ success: false, error: err.message });
   }
 });

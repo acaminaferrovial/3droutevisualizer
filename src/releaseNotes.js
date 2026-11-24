@@ -1,13 +1,46 @@
 /**
  * Notas de versión de Route3D.
  * Para publicar una nueva versión en el futuro:
- * 1) Sube `APP_VERSION` (ej. '1.1.0').
+ * 1) Sube `APP_VERSION` (ej. '1.2.0').
  * 2) Añade el nuevo objeto al principio del array `RELEASE_NOTES`.
- * Automáticamente volverá a mostrarse una sola vez a cada usuario al entrar en la app.
+ * Automáticamente volverá a mostrarse una sola vez a cada usuario al entrar en la app,
+ * y las versiones anteriores seguirán accesibles pulsando en el botón de versión del pie de página.
  */
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.1.0';
 
 export const RELEASE_NOTES = [
+  {
+    version: '1.1.0',
+    date: 'Noviembre 2026',
+    title: 'Importación Strava, Sincronización Garmin PC y 0 Duplicados',
+    subtitle: 'Importa todo tu historial de Strava o sincroniza tu Garmin Edge por USB sin repetir ninguna ruta.',
+    highlights: [
+      {
+        tag: 'Nuevo',
+        title: 'Importador oficial de Strava (.zip)',
+        description:
+          'En Actividades tienes el botón «Importar historial de Strava» para subir el export_xxxx.zip completo de tu cuenta gratuita (leyendo activities.csv con tus títulos, notas y bicicletas).'
+      },
+      {
+        tag: 'Nuevo',
+        title: 'Sincronizar Garmin conectado al ordenador',
+        description:
+          'Conecta tu Edge 1040 por USB, pulsa «Sincronizar Garmin (PC)» y elige la carpeta raíz de tu Garmin para importar automáticamente todos los archivos .fit de Actividades.'
+      },
+      {
+        tag: 'Seguridad',
+        title: 'Motor anti-duplicados de 3 capas (Strava ↔ Garmin)',
+        description:
+          'Comprobación por hash de archivo, ID externo y huella espacio-temporal (fecha/hora, distancia y punto GPS de salida) para garantizar cero rutas duplicadas.'
+      },
+      {
+        tag: 'Mejora',
+        title: 'Subida de actividades unificada en Actividades',
+        description:
+          'El botón «Subir actividad (GPX / FIT)» ahora vive dentro de Actividades junto a Strava y Garmin para no confundirlo con la carga de rutas en el Planificador.'
+      }
+    ]
+  },
   {
     version: '1.0.0',
     date: 'Noviembre 2026',

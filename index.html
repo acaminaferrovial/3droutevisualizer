@@ -85,14 +85,6 @@
               <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
             </svg>
           </button>
-          <button id="open-upload-modal-btn" class="btn btn-primary" type="button">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-              <polyline points="17 8 12 3 7 8" />
-              <line x1="12" y1="3" x2="12" y2="15" />
-            </svg>
-            <span>Subir GPX</span>
-          </button>
           <button id="header-user-btn" class="header-user-btn" type="button" title="Ir a Mi Perfil">
             <span class="user-avatar-sm" id="header-user-avatar">A</span>
             <span class="header-user-name" id="header-user-name">Mi Perfil</span>
@@ -110,6 +102,22 @@
             <div>
               <h1 class="page-title">Rutas en Bicicleta</h1>
               <p class="page-subtitle" id="activities-count">Tus salidas y entrenamientos de ciclismo</p>
+            </div>
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+              <button id="open-garmin-sync-modal-btn" class="btn btn-secondary" type="button">
+                Sincronizar Garmin (PC)
+              </button>
+              <button id="open-import-history-modal-btn" class="btn btn-secondary" type="button">
+                Importar historial de Strava
+              </button>
+              <button id="open-upload-modal-btn" class="btn btn-primary" type="button">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" y1="3" x2="12" y2="15" />
+                </svg>
+                <span>Subir actividad (GPX / FIT)</span>
+              </button>
             </div>
           </div>
 
@@ -1250,6 +1258,93 @@
       </div>
     </div>
 
+    <!-- MODAL: SINCRONIZAR CARPETA DEL GARMIN EN EL ORDENADOR -->
+    <div class="modal-backdrop" id="garmin-sync-modal" style="display: none;">
+      <div class="modal-content modal-lg" role="dialog" aria-modal="true" aria-labelledby="garmin-sync-title">
+        <div class="modal-header">
+          <div>
+            <h3 id="garmin-sync-title">Sincronizar Garmin conectado al ordenador</h3>
+            <p style="font-size: 12px; color: var(--text-muted); margin-top: 2px;">
+              Selecciona la carpeta raíz de tu Garmin (ej. <code>GARMIN</code> o <code>E:\</code>). Buscará automáticamente en <code>Garmin/Activities</code> y sincronizará todos los <code>.fit</code> sin duplicar ni uno solo.
+            </p>
+          </div>
+          <button class="modal-close" id="close-garmin-sync-modal" type="button" aria-label="Cerrar">&times;</button>
+        </div>
+
+        <div class="modal-form">
+          <div class="modal-section-box" style="gap: 8px;">
+            <span style="font-size: 12px; font-weight: 600; color: var(--text-primary);">Cómo funciona:</span>
+            <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5;">
+              1. Conecta tu <strong>Garmin Edge 1040</strong> al ordenador por USB.<br />
+              2. Pulsa el botón de abajo y elige la unidad o carpeta raíz de tu Garmin (o directamente su carpeta <code>Activities</code>).<br />
+              3. Route3D leerá todos los archivos <code>.fit</code> y los cruzará con tu historial de Strava y Garmin para importar únicamente las rutas nuevas.
+            </p>
+          </div>
+
+          <input type="file" id="garmin-folder-fallback-input" webkitdirectory directory multiple style="display: none;" />
+
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+            <button type="button" class="btn btn-primary" id="garmin-pick-folder-btn" style="flex: 1; justify-content: center; padding: 11px 18px;">
+              Seleccionar carpeta raíz del Garmin y sincronizar
+            </button>
+          </div>
+
+          <div id="garmin-sync-status-box" class="modal-section-box" style="display: none;"></div>
+
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" id="close-garmin-sync-footer-btn">Cerrar</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODAL: IMPORTAR HISTORIAL DE STRAVA (.ZIP) SIN DUPLICADOS -->
+    <div class="modal-backdrop" id="import-history-modal" style="display: none;">
+      <div class="modal-content modal-lg" role="dialog" aria-modal="true" aria-labelledby="import-history-title">
+        <div class="modal-header">
+          <div>
+            <h3 id="import-history-title">Importar historial de Strava</h3>
+            <p style="font-size: 12px; color: var(--text-muted); margin-top: 2px;">
+              Sube el archivo <code>.zip</code> de exportación de Strava (con su <code>activities.csv</code> cerrado). Si ya subiste rutas desde Garmin o manualmente, no se duplicará ninguna.
+            </p>
+          </div>
+          <button class="modal-close" id="close-import-history-modal" type="button" aria-label="Cerrar">&times;</button>
+        </div>
+
+        <form id="import-history-form" class="modal-form">
+          <div class="modal-section-box" style="gap: 6px;">
+            <span style="font-size: 12px; font-weight: 600; color: var(--text-primary);">Cómo descargar gratis tu archivo de Strava:</span>
+            <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5;">
+              En Strava: <strong>Mi Cuenta → Descargar o eliminar tu cuenta → Solicitar tu archivo</strong>. Cuando recibas el correo de Strava, sube aquí directamente el <code>export_xxxx.zip</code> completo sin descomprimir.
+            </p>
+          </div>
+
+          <div class="drop-zone" id="history-drop-zone">
+            <svg class="drop-zone-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+            <p><strong>Arrastra tu archivo .ZIP de Strava</strong> o haz clic para seleccionarlo</p>
+            <input
+              type="file"
+              id="history-files-input"
+              accept=".zip"
+              style="display: none;"
+            />
+            <span class="selected-file-name" id="history-selected-files-label">Ningún archivo seleccionado</span>
+          </div>
+
+          <div id="history-import-results" class="modal-section-box" style="display: none;"></div>
+
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" id="cancel-import-history-btn">Cerrar</button>
+            <button type="submit" class="btn btn-primary" id="submit-import-history-btn">Iniciar importación</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
     <!-- MODAL: SUBIR GPX -->
     <div class="modal-backdrop" id="upload-modal" style="display: none;">
       <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="upload-modal-title">
@@ -1265,8 +1360,8 @@
               <polyline points="17 8 12 3 7 8" />
               <line x1="12" y1="3" x2="12" y2="15" />
             </svg>
-            <p><strong>Arrastra tu archivo .gpx</strong> o haz clic para seleccionarlo</p>
-            <input type="file" id="modal-gpx-input" accept=".gpx" style="display: none;" />
+            <p><strong>Arrastra tu archivo .gpx o .fit</strong> o haz clic para seleccionarlo</p>
+            <input type="file" id="modal-gpx-input" accept=".gpx,.fit,.gpx.gz,.fit.gz" style="display: none;" />
             <span class="selected-file-name" id="selected-file-name">Ningún archivo seleccionado</span>
           </div>
 

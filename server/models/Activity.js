@@ -49,6 +49,12 @@ const ActivitySchema = new mongoose.Schema({
   gear: { type: String, default: '' }, // Zapatillas, bici, etc.
   gearId: { type: mongoose.Schema.Types.ObjectId, ref: 'Gear', default: null },
   
+  // Origen y huella anti-duplicados (Strava / Garmin / Manual)
+  source: { type: String, enum: ['manual', 'strava', 'garmin'], default: 'manual' },
+  externalId: { type: String, default: null },
+  fileHash: { type: String, default: null },
+  startCoord: { type: [Number], default: null }, // [lng, lat]
+
   // Datos Geoespaciales y perfiles
   geojson: { type: Object, required: true }, // GeoJSON Feature / FeatureCollection
   splits: [SplitSchema],
@@ -63,8 +69,10 @@ const ActivitySchema = new mongoose.Schema({
   timestamps: true
 });
 
-// Índices para búsquedas eficientes
-ActivitySchema.index({ startDate: -1 });
+// Índices para búsquedas eficientes y deduplicación instantánea
+ActivitySchema.index({ userId: 1, startDate: -1 });
+ActivitySchema.index({ userId: 1, fileHash: 1 });
+ActivitySchema.index({ userId: 1, externalId: 1 });
 ActivitySchema.index({ type: 1 });
 
 const Activity = mongoose.model('Activity', ActivitySchema);

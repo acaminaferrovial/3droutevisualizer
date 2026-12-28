@@ -2,7 +2,7 @@ import zlib from 'node:zlib';
 import AdmZip from 'adm-zip';
 import { parseGPX } from './gpxParser.js';
 import { parseFIT } from './fitParser.js';
-import { computeFileHash, extractStartCoordFromGeojson, findDuplicateActivity } from './deduplicator.js';
+import { computeFileHash, extractStartCoordFromGeojson, findDuplicateActivity, isDateInRange } from './deduplicator.js';
 import Activity from '../models/Activity.js';
 import Gear from '../models/Gear.js';
 
@@ -116,182 +116,189 @@ export async function parseActivityFileBuffer(rawBuffer, originalName, meta = {}
   throw new Error(`Formato no soportado (${originalName}). Usa .gpx, .fit o el .zip de exportación de Strava.`);
 }
 
-async function processActivityImportQueue(userId, queue) {
-  const userBikes = await Gear.find({ userId }).lean();
-  const findGearByName = (gearName) => {
-    if (!gearName) return null;
-    const norm = gearName.trim().toLowerCase();
-    return userBikes.find((b) => b.name.trim().toLowerCase() === norm) || null;
-  };
-  const defaultBike = userBikes.find((b) => b.isDefault && !b.retired) || null;
+  async function processActivityImportQueue(userId, queue, dateRange = {}) {
+    const userBikes = await Gear.find({ userId }).lean();
+    const findGearByName = (gearName) => {
+      if (!gearName) return null;
+      const norm = gearName.trim().toLowerCase();
+      return userBikes.find((b) => b.name.trim().toLowerCase() === norm) || null;
+    };
+    const defaultBike = userBikes.find((b) => b.isDefault && !b.retired) || null;
 
-  const imported = [];
-  const duplicates = [];
-  const skippedNonCycling = [];
-  const errors = [];
-  const acceptedBatchMeta = [];
+    const imported = [];
+    const duplicates = [];
+    const skippedNonCycling = [];
+    const skippedOutOfRange = [];
+    const errors = [];
+    const acceptedBatchMeta = [];
 
-  for (const item of queue) {
-    try {
-      let resolvedType = undefined;
-      if (item.csvMeta?.rawType) {
-        resolvedType = mapStravaSportToCycling(item.csvMeta.rawType);
-        if (!resolvedType) {
-          skippedNonCycling.push({ file: item.name, sport: item.csvMeta.rawType });
+    for (const item of queue) {
+      try {
+        let resolvedType = undefined;
+        if (item.csvMeta?.rawType) {
+          resolvedType = mapStravaSportToCycling(item.csvMeta.rawType);
+          if (!resolvedType) {
+            skippedNonCycling.push({ file: item.name, sport: item.csvMeta.rawType });
+            continue;
+          }
+        }
+
+        const fileHash = computeFileHash(item.buffer);
+        const parsed = await parseActivityFileBuffer(item.buffer, item.name, {
+          title: item.csvMeta?.title || undefined,
+          type: resolvedType,
+          startDate: item.csvMeta?.startDate || undefined
+        });
+
+        if (parsed?.skippedNonCycling) {
+          skippedNonCycling.push({ file: item.name, sport: parsed.rawSport || 'No ciclismo' });
           continue;
         }
-      }
 
-      const fileHash = computeFileHash(item.buffer);
-      const parsed = await parseActivityFileBuffer(item.buffer, item.name, {
-        title: item.csvMeta?.title || undefined,
-        type: resolvedType,
-        startDate: item.csvMeta?.startDate || undefined
-      });
+        const candidate = {
+          ...parsed,
+          userId,
+          source: item.source,
+          externalId: item.csvMeta?.externalId || null,
+          fileHash,
+          startCoord: parsed.startCoord || extractStartCoordFromGeojson(parsed.geojson)
+        };
 
-      if (parsed?.skippedNonCycling) {
-        skippedNonCycling.push({ file: item.name, sport: parsed.rawSport || 'No ciclismo' });
-        continue;
-      }
-
-      const candidate = {
-        ...parsed,
-        userId,
-        source: item.source,
-        externalId: item.csvMeta?.externalId || null,
-        fileHash,
-        startCoord: parsed.startCoord || extractStartCoordFromGeojson(parsed.geojson)
-      };
-
-      // Motor anti-duplicados (Strava <-> Garmin <-> Manual)
-      const dupCheck = await findDuplicateActivity(userId, candidate, acceptedBatchMeta);
-      if (dupCheck.isDuplicate) {
-        duplicates.push({
-          file: item.name,
-          title: candidate.title,
-          reason: dupCheck.reason,
-          matchedTitle: dupCheck.matchedTitle
-        });
-        continue;
-      }
-
-      if (item.csvMeta?.description) candidate.description = item.csvMeta.description;
-      if (item.csvMeta?.gear) {
-        const matchedBike = findGearByName(item.csvMeta.gear);
-        if (matchedBike) {
-          candidate.gearId = matchedBike._id;
-          candidate.gear = matchedBike.name;
-        } else {
-          candidate.gear = item.csvMeta.gear;
+        if (!isDateInRange(candidate.startDate, dateRange)) {
+          skippedOutOfRange.push({ file: item.name, startDate: candidate.startDate });
+          continue;
         }
-      } else if (item.source === 'garmin' && defaultBike) {
-        candidate.gearId = defaultBike._id;
-        candidate.gear = defaultBike.name;
-      }
 
-      const created = await Activity.create(candidate);
-      acceptedBatchMeta.push({
-        title: created.title,
-        startDate: created.startDate,
-        distance: created.distance,
-        fileHash: created.fileHash,
-        externalId: created.externalId,
-        startCoord: created.startCoord
-      });
-      imported.push({
-        _id: created._id,
-        title: created.title,
-        startDate: created.startDate,
-        distanceKm: Number(((created.distance || 0) / 1000).toFixed(2)),
-        source: created.source
-      });
-    } catch (err) {
-      errors.push({ file: item.name, error: err.message });
-    }
-  }
+        // Motor anti-duplicados (Strava <-> Garmin <-> Manual)
+        const dupCheck = await findDuplicateActivity(userId, candidate, acceptedBatchMeta);
+        if (dupCheck.isDuplicate) {
+          duplicates.push({
+            file: item.name,
+            title: candidate.title,
+            reason: dupCheck.reason,
+            matchedTitle: dupCheck.matchedTitle
+          });
+          continue;
+        }
 
-  return {
-    totalProcessed: queue.length,
-    importedCount: imported.length,
-    skippedDuplicatesCount: duplicates.length,
-    skippedNonCyclingCount: skippedNonCycling.length,
-    failedCount: errors.length,
-    imported: imported.slice(0, 50),
-    duplicates: duplicates.slice(0, 50),
-    errors: errors.slice(0, 20)
-  };
-}
+        if (item.csvMeta?.description) candidate.description = item.csvMeta.description;
+        if (item.csvMeta?.gear) {
+          const matchedBike = findGearByName(item.csvMeta.gear);
+          if (matchedBike) {
+            candidate.gearId = matchedBike._id;
+            candidate.gear = matchedBike.name;
+          } else {
+            candidate.gear = item.csvMeta.gear;
+          }
+        } else if (item.source === 'garmin' && defaultBike) {
+          candidate.gearId = defaultBike._id;
+          candidate.gear = defaultBike.name;
+        }
 
-/**
- * Importa el archivo .zip de Strava (con su activities.csv cerrado)
- * garantizando CERO duplicados mediante el motor de 3 capas.
- */
-export async function importHistoryFiles(userId, uploadedFiles = []) {
-  const queue = [];
-  for (const file of uploadedFiles) {
-    const lowerName = (file.originalname || '').toLowerCase();
-    if (!lowerName.endsWith('.zip')) {
-      throw new Error('Este importador solo acepta el archivo .zip de exportación de Strava.');
-    }
-
-    const zip = new AdmZip(file.buffer);
-    const entries = zip.getEntries();
-
-    let csvMetaMap = new Map();
-    const csvEntry = entries.find((e) => !e.isDirectory && e.entryName.toLowerCase().endsWith('activities.csv'));
-    if (!csvEntry) {
-      throw new Error('El archivo .zip no contiene el fichero activities.csv oficial de Strava.');
-    }
-    csvMetaMap = parseStravaActivitiesCSV(csvEntry.getData().toString('utf-8'));
-
-    for (const entry of entries) {
-      if (entry.isDirectory) continue;
-      const entryLower = entry.entryName.toLowerCase();
-      if (
-        entryLower.endsWith('.gpx') ||
-        entryLower.endsWith('.gpx.gz') ||
-        entryLower.endsWith('.fit') ||
-        entryLower.endsWith('.fit.gz')
-      ) {
-        const cleanKey = entryLower.replace(/\\/g, '/').replace(/^\.\//, '');
-        const baseKey = cleanKey.split('/').pop();
-        const csvMeta = csvMetaMap.get(cleanKey) || csvMetaMap.get(baseKey) || null;
-
-        queue.push({
-          buffer: entry.getData(),
-          name: entry.entryName,
-          source: 'strava',
-          csvMeta
+        const created = await Activity.create(candidate);
+        acceptedBatchMeta.push({
+          title: created.title,
+          startDate: created.startDate,
+          distance: created.distance,
+          fileHash: created.fileHash,
+          externalId: created.externalId,
+          startCoord: created.startCoord
         });
+        imported.push({
+          _id: created._id,
+          title: created.title,
+          startDate: created.startDate,
+          distanceKm: Number(((created.distance || 0) / 1000).toFixed(2)),
+          source: created.source
+        });
+      } catch (err) {
+        errors.push({ file: item.name, error: err.message });
       }
     }
+
+    return {
+      totalProcessed: queue.length,
+      importedCount: imported.length,
+      skippedDuplicatesCount: duplicates.length,
+      skippedNonCyclingCount: skippedNonCycling.length,
+      skippedOutOfRangeCount: skippedOutOfRange.length,
+      failedCount: errors.length,
+      imported: imported.slice(0, 50),
+      duplicates: duplicates.slice(0, 50),
+      errors: errors.slice(0, 20)
+    };
   }
 
-  return processActivityImportQueue(userId, queue);
-}
+  /**
+   * Importa el archivo .zip de Strava (con su activities.csv cerrado)
+   * garantizando CERO duplicados mediante el motor de 3 capas.
+   */
+    export async function importHistoryFiles(userId, uploadedFiles = [], dateRange = {}) {
+      const queue = [];
+      for (const file of uploadedFiles) {
+        const lowerName = (file.originalname || '').toLowerCase();
+        if (!lowerName.endsWith('.zip')) {
+          throw new Error('Este importador solo acepta el archivo .zip de exportación de Strava.');
+        }
 
-/**
- * Sincroniza un lote de archivos .fit / .fit.gz / .gpx leídos desde la carpeta del Garmin conectado al PC
- * garantizando CERO duplicados mediante el motor de 3 capas.
- */
-export async function importGarminFolderFiles(userId, uploadedFiles = []) {
-  const queue = [];
-  for (const file of uploadedFiles) {
-    const lowerName = (file.originalname || '').toLowerCase();
-    if (
-      lowerName.endsWith('.fit') ||
-      lowerName.endsWith('.fit.gz') ||
-      lowerName.endsWith('.gpx') ||
-      lowerName.endsWith('.gpx.gz')
-    ) {
-      queue.push({
-        buffer: file.buffer,
-        name: file.originalname,
-        source: 'garmin',
-        csvMeta: null
-      });
+        const zip = new AdmZip(file.buffer);
+        const entries = zip.getEntries();
+
+        let csvMetaMap = new Map();
+        const csvEntry = entries.find((e) => !e.isDirectory && e.entryName.toLowerCase().endsWith('activities.csv'));
+        if (!csvEntry) {
+          throw new Error('El archivo .zip no contiene el fichero activities.csv oficial de Strava.');
+        }
+        csvMetaMap = parseStravaActivitiesCSV(csvEntry.getData().toString('utf-8'));
+
+        for (const entry of entries) {
+          if (entry.isDirectory) continue;
+          const entryLower = entry.entryName.toLowerCase();
+          if (
+            entryLower.endsWith('.gpx') ||
+            entryLower.endsWith('.gpx.gz') ||
+            entryLower.endsWith('.fit') ||
+            entryLower.endsWith('.fit.gz')
+          ) {
+            const cleanKey = entryLower.replace(/\\/g, '/').replace(/^\.\//, '');
+            const baseKey = cleanKey.split('/').pop();
+            const csvMeta = csvMetaMap.get(cleanKey) || csvMetaMap.get(baseKey) || null;
+
+            queue.push({
+              buffer: entry.getData(),
+              name: entry.entryName,
+              source: 'strava',
+              csvMeta
+            });
+          }
+        }
+      }
+
+      return processActivityImportQueue(userId, queue, dateRange);
     }
-  }
 
-  return processActivityImportQueue(userId, queue);
-}
+    /**
+     * Sincroniza un lote de archivos .fit / .fit.gz / .gpx leídos desde la carpeta del Garmin conectado al PC
+     * garantizando CERO duplicados mediante el motor de 3 capas.
+     */
+      export async function importGarminFolderFiles(userId, uploadedFiles = [], dateRange = {}) {
+        const queue = [];
+        for (const file of uploadedFiles) {
+          const lowerName = (file.originalname || '').toLowerCase();
+          if (
+            lowerName.endsWith('.fit') ||
+            lowerName.endsWith('.fit.gz') ||
+            lowerName.endsWith('.gpx') ||
+            lowerName.endsWith('.gpx.gz')
+          ) {
+            queue.push({
+              buffer: file.buffer,
+              name: file.originalname,
+              source: 'garmin',
+              csvMeta: null
+            });
+          }
+        }
+
+        return processActivityImportQueue(userId, queue, dateRange);
+      }

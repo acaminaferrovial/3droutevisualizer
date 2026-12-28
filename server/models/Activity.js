@@ -49,8 +49,8 @@ const ActivitySchema = new mongoose.Schema({
   gear: { type: String, default: '' }, // Zapatillas, bici, etc.
   gearId: { type: mongoose.Schema.Types.ObjectId, ref: 'Gear', default: null },
   
-  // Origen y huella anti-duplicados (Strava / Garmin / Manual)
-  source: { type: String, enum: ['manual', 'strava', 'garmin'], default: 'manual' },
+  // Origen y huella anti-duplicados (Strava / Garmin / Intervals / Manual)
+  source: { type: String, enum: ['manual', 'strava', 'garmin', 'intervals'], default: 'manual' },
   externalId: { type: String, default: null },
   fileHash: { type: String, default: null },
   startCoord: { type: [Number], default: null }, // [lng, lat]

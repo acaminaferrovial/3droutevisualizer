@@ -124,3 +124,27 @@ export async function findDuplicateActivity(userId, candidate, inMemoryBatch = [
 
   return { isDuplicate: false };
 }
+
+/**
+ * Comprueba si una fecha (YYYY-MM-DD o Date) cae dentro del rango opcional { fromDate, toDate }.
+ */
+export function isDateInRange(dateValue, { fromDate, toDate } = {}) {
+  const hasFrom = Boolean(fromDate && String(fromDate).trim());
+  const hasTo = Boolean(toDate && String(toDate).trim());
+  if (!hasFrom && !hasTo) return true;
+
+  if (!dateValue) return false;
+  const dt = new Date(dateValue);
+  if (Number.isNaN(dt.getTime())) return false;
+
+  const ts = dt.getTime();
+  if (hasFrom) {
+    const fromMs = new Date(`${String(fromDate).trim()}T00:00:00.000Z`).getTime();
+    if (Number.isFinite(fromMs) && ts < fromMs) return false;
+  }
+  if (hasTo) {
+    const toMs = new Date(`${String(toDate).trim()}T23:59:59.999Z`).getTime();
+    if (Number.isFinite(toMs) && ts > toMs) return false;
+  }
+  return true;
+}

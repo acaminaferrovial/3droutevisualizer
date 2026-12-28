@@ -4,7 +4,10 @@ import Activity from '../models/Activity.js';
 import Gear from '../models/Gear.js';
 import { parseGPX } from '../utils/gpxParser.js';
 import { parseActivityFileBuffer, importHistoryFiles, importGarminFolderFiles } from '../utils/stravaImporter.js';
+import { syncUserIntervalsActivities } from '../utils/intervalsSync.js';
 import { computeFileHash, extractStartCoordFromGeojson, findDuplicateActivity } from '../utils/deduplicator.js';
+import { decryptSecret } from '../utils/auth.js';
+import User from '../models/User.js';
 import { seedInitialActivities } from '../utils/seedData.js';
 import { requireAuth } from '../middleware/auth.js';
 import { SECURITY_CONFIG, buildOwnershipFilter } from '../config/security.js';
@@ -233,7 +236,11 @@ router.post('/import-history', historyUpload.array('historyFiles', 5), async (re
       });
     }
 
-    const summary = await importHistoryFiles(req.user._id, files);
+    const dateRange = {
+      fromDate: req.body?.fromDate || '',
+      toDate: req.body?.toDate || ''
+    };
+    const summary = await importHistoryFiles(req.user._id, files, dateRange);
     res.status(200).json({
       success: true,
       summary
@@ -258,13 +265,67 @@ router.post('/sync-garmin-folder', historyUpload.array('garminFiles', 100), asyn
       });
     }
 
-    const summary = await importGarminFolderFiles(req.user._id, files);
+    const dateRange = {
+      fromDate: req.body?.fromDate || '',
+      toDate: req.body?.toDate || ''
+    };
+    const summary = await importGarminFolderFiles(req.user._id, files, dateRange);
     res.status(200).json({
       success: true,
       summary
     });
   } catch (err) {
     console.error('Error sincronizando carpeta Garmin:', err);
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * POST /api/activities/sync-intervals
+ * Sincroniza automáticamente las salidas nuevas desde Intervals.icu (Garmin Connect -> Intervals.icu -> Route3D)
+ */
+router.post('/sync-intervals', async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user || !user.intervalsApiKeyEnc) {
+      return res.status(400).json({
+        success: false,
+        error: 'Configura primero tu API Key de Intervals.icu en Mi Perfil.'
+      });
+    }
+
+    const apiKey = decryptSecret(user.intervalsApiKeyEnc);
+    if (!apiKey) {
+      return res.status(400).json({
+        success: false,
+        error: 'No se pudo descifrar tu API Key de Intervals.icu. Vuelve a guardarla en Mi Perfil.'
+      });
+    }
+
+    const daysBack = Math.min(365, Math.max(1, parseInt(req.body?.daysBack, 10) || 30));
+    const dateRange = {
+      fromDate: req.body?.fromDate || '',
+      toDate: req.body?.toDate || ''
+    };
+    const summary = await syncUserIntervalsActivities(
+      req.user._id,
+      apiKey,
+      user.intervalsAthleteId || '0',
+      daysBack,
+      user.intervalsAuthType || 'apikey',
+      dateRange
+    );
+
+    user.intervalsLastSyncAt = new Date();
+    await user.save();
+
+    res.json({
+      success: true,
+      lastSyncAt: user.intervalsLastSyncAt,
+      summary
+    });
+  } catch (err) {
+    console.error('Error sincronizando Intervals.icu:', err);
     res.status(400).json({ success: false, error: err.message });
   }
 });

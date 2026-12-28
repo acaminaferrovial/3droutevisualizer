@@ -23,6 +23,12 @@ export const RELEASE_NOTES = [
       },
       {
         tag: 'Nuevo',
+        title: 'Sincronización automática con Intervals.icu (Garmin Connect)',
+        description:
+          'Configura tu API Key gratuita de Intervals.icu en Mi Perfil para que tus salidas del Edge 1040 se importen automáticamente al entrar en Route3D o al pulsar «Sincronizar Intervals.icu».'
+      },
+      {
+        tag: 'Nuevo',
         title: 'Sincronizar Garmin conectado al ordenador',
         description:
           'Conecta tu Edge 1040 por USB, pulsa «Sincronizar Garmin (PC)» y elige la carpeta raíz de tu Garmin para importar automáticamente todos los archivos .fit de Actividades.'

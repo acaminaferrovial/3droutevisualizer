@@ -75,8 +75,34 @@ export function sanitizeUser(userDoc) {
     restingHeartrate: u.restingHeartrate ?? null,
     hasGarminApiKey: Boolean(u.garminApiKeyHash),
     garminApiKeyPrefix: u.garminApiKeyPrefix || '',
+    hasIntervalsConfig: Boolean(u.intervalsApiKeyEnc),
+    intervalsAuthType: u.intervalsAuthType || (u.intervalsApiKeyEnc ? 'apikey' : null),
+    intervalsAthleteId: u.intervalsAthleteId || '0',
+    intervalsAutoSync: u.intervalsAutoSync !== false,
+    intervalsLastSyncAt: u.intervalsLastSyncAt || null,
     createdAt: u.createdAt
   };
+}
+
+export function encryptSecret(plainText) {
+  if (!plainText) return null;
+  const key = crypto.createHash('sha256').update(getSecret()).digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(String(plainText), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+export function decryptSecret(encStr) {
+  if (!encStr || !String(encStr).includes(':')) return '';
+  const [ivHex, tagHex, dataHex] = String(encStr).split(':');
+  if (!ivHex || !tagHex || !dataHex) return '';
+  const key = crypto.createHash('sha256').update(getSecret()).digest();
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+  const decrypted = Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]);
+  return decrypted.toString('utf8');
 }
 
 export function generateGarminApiKey() {

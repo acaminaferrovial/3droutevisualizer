@@ -1,0 +1,43 @@
+services:
+  - type: web
+    name: route3d-visualizer
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ALLOW_PUBLIC_REGISTRATION
+        value: "false"
+      - key: ENABLE_DEMO_LOGIN
+        value: "false"
+      - key: ENABLE_AUTO_SEED
+        value: "false"
+      - key: ALLOW_RESEED_ENDPOINT
+        value: "false"
+      - key: DATA_PRIVACY_ROUTES
+        value: private
+      - key: DATA_PRIVACY_PLANNED_ROUTES
+        value: private
+      - key: DATA_PRIVACY_SEGMENTS
+        value: private
+      - key: DATA_PRIVACY_HEATMAP
+        value: private
+      - key: DATA_PRIVACY_WATER_SOURCES
+        value: private
+      - key: JWT_SECRET
+        generateValue: true
+      - key: MONGODB_URI
+        sync: false
+      - key: VITE_MAPBOX_TOKEN
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: APP_BASE_URL
+        sync: false
+      - key: INTERVALS_CLIENT_ID
+        sync: false
+      - key: INTERVALS_CLIENT_SECRET
+        sync: false

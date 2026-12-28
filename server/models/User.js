@@ -17,7 +17,12 @@ const UserSchema = new mongoose.Schema(
     maxHeartrate: { type: Number, default: null },
     restingHeartrate: { type: Number, default: null },
     garminApiKeyHash: { type: String, default: null, index: true },
-    garminApiKeyPrefix: { type: String, default: '' }
+    garminApiKeyPrefix: { type: String, default: '' },
+    intervalsAthleteId: { type: String, default: '0', trim: true },
+    intervalsApiKeyEnc: { type: String, default: null },
+    intervalsAuthType: { type: String, enum: ['apikey', 'oauth', null], default: null },
+    intervalsAutoSync: { type: Boolean, default: true },
+    intervalsLastSyncAt: { type: Date, default: null }
   },
   {
     timestamps: true

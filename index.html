@@ -104,6 +104,9 @@
               <p class="page-subtitle" id="activities-count">Tus salidas y entrenamientos de ciclismo</p>
             </div>
             <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+              <button id="sync-intervals-btn" class="btn btn-secondary" type="button" title="Sincronizar salidas nuevas desde Intervals.icu">
+                Sincronizar Intervals.icu
+              </button>
               <button id="open-garmin-sync-modal-btn" class="btn btn-secondary" type="button">
                 Sincronizar Garmin (PC)
               </button>
@@ -915,6 +918,51 @@
             </div>
           </form>
 
+          <!-- INTEGRACIÓN INTERVALS.ICU (GARMIN CONNECT -> ROUTE3D AUTOMÁTICO) -->
+          <div class="dashboard-card" style="margin-top: 18px;">
+            <div class="section-title-row" style="margin-bottom: 10px;">
+              <div>
+                <h3 style="margin-bottom: 2px;">Integración Intervals.icu (Sincronización automática)</h3>
+                <p style="font-size: 12.5px; color: var(--text-muted);">
+                  Conecta tu cuenta de <strong>Intervals.icu</strong> (vinculada gratis a tu Garmin Connect) con un clic para importar automáticamente cada salida de tu Edge 1040 sin duplicados.
+                </p>
+              </div>
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span id="intervals-status-pill" class="footer-version-pill">Sin configurar</span>
+                <button type="button" class="btn btn-primary btn-xs" id="intervals-oauth-connect-btn">Conectar con Intervals.icu</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="intervals-sync-now-btn" style="display: none;">Sincronizar últimos 90 días</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="intervals-disconnect-btn" style="display: none;">Desvincular</button>
+              </div>
+            </div>
+
+            <span id="intervals-feedback-msg" style="display: block; font-size: 12px; color: var(--text-muted); margin-bottom: 6px;"></span>
+
+            <details style="margin-top: 8px;">
+              <summary style="font-size: 12px; color: var(--text-muted); cursor: pointer;">Configuración manual avanzada (API Key)</summary>
+              <form id="intervals-config-form" style="display: flex; flex-direction: column; gap: 12px; margin-top: 10px;">
+                <div class="form-row">
+                  <div class="form-group">
+                    <label for="intervals-api-key">API Key de Intervals.icu</label>
+                    <input type="password" id="intervals-api-key" placeholder="Pega aquí tu API Key (se guarda cifrada)" autocomplete="off" />
+                  </div>
+                  <div class="form-group">
+                    <label for="intervals-athlete-id">Athlete ID (por defecto 0)</label>
+                    <input type="text" id="intervals-athlete-id" value="0" placeholder="0 o i123456" />
+                  </div>
+                </div>
+
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+                  <label class="checkbox-row" for="intervals-auto-sync">
+                    <input type="checkbox" id="intervals-auto-sync" checked />
+                    <span>Sincronizar automáticamente las últimas salidas al entrar en Route3D</span>
+                  </label>
+
+                  <button type="submit" class="btn btn-secondary btn-xs" id="intervals-save-btn">Guardar API Key</button>
+                </div>
+              </form>
+            </details>
+          </div>
+
           <!-- INTEGRACIÓN GARMIN EDGE 1040 (CONNECT IQ) -->
           <div class="dashboard-card" style="margin-top: 18px;">
             <div class="section-title-row" style="margin-bottom: 10px;">
@@ -1281,6 +1329,20 @@
             </p>
           </div>
 
+          <div class="modal-section-box" style="gap: 8px;">
+            <span style="font-size: 12px; font-weight: 600; color: var(--text-primary);">Filtrar por rango de fechas (opcional)</span>
+            <div class="form-row">
+              <div class="form-group">
+                <label for="garmin-sync-from-date">Desde</label>
+                <input type="date" id="garmin-sync-from-date" />
+              </div>
+              <div class="form-group">
+                <label for="garmin-sync-to-date">Hasta</label>
+                <input type="date" id="garmin-sync-to-date" />
+              </div>
+            </div>
+          </div>
+
           <input type="file" id="garmin-folder-fallback-input" webkitdirectory directory multiple style="display: none;" />
 
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
@@ -1319,6 +1381,20 @@
             </p>
           </div>
 
+          <div class="modal-section-box" style="gap: 8px;">
+            <span style="font-size: 12px; font-weight: 600; color: var(--text-primary);">Filtrar por rango de fechas (opcional)</span>
+            <div class="form-row">
+              <div class="form-group">
+                <label for="import-history-from-date">Desde</label>
+                <input type="date" id="import-history-from-date" />
+              </div>
+              <div class="form-group">
+                <label for="import-history-to-date">Hasta</label>
+                <input type="date" id="import-history-to-date" />
+              </div>
+            </div>
+          </div>
+
           <div class="drop-zone" id="history-drop-zone">
             <svg class="drop-zone-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -1340,6 +1416,41 @@
           <div class="modal-actions">
             <button type="button" class="btn btn-secondary" id="cancel-import-history-btn">Cerrar</button>
             <button type="submit" class="btn btn-primary" id="submit-import-history-btn">Iniciar importación</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- MODAL: SINCRONIZAR INTERVALS.ICU POR RANGO DE FECHAS -->
+    <div class="modal-backdrop" id="intervals-sync-modal" style="display: none;">
+      <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="intervals-sync-title">
+        <div class="modal-header">
+          <div>
+            <h3 id="intervals-sync-title">Sincronizar desde Intervals.icu</h3>
+            <p style="font-size: 12px; color: var(--text-muted); margin-top: 2px;">
+              Elige el rango de fechas de los archivos <code>.fit</code> que quieres importar desde tu cuenta de Intervals.icu.
+            </p>
+          </div>
+          <button class="modal-close" id="close-intervals-sync-modal" type="button" aria-label="Cerrar">&times;</button>
+        </div>
+
+        <form id="intervals-sync-form" class="modal-form">
+          <div class="form-row">
+            <div class="form-group">
+              <label for="intervals-sync-from-date">Desde</label>
+              <input type="date" id="intervals-sync-from-date" />
+            </div>
+            <div class="form-group">
+              <label for="intervals-sync-to-date">Hasta</label>
+              <input type="date" id="intervals-sync-to-date" />
+            </div>
+          </div>
+
+          <div id="intervals-sync-results" class="modal-section-box" style="display: none;"></div>
+
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" id="cancel-intervals-sync-btn">Cerrar</button>
+            <button type="submit" class="btn btn-primary" id="submit-intervals-sync-btn">Sincronizar ahora</button>
           </div>
         </form>
       </div>

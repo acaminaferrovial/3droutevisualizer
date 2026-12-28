@@ -3,12 +3,14 @@ services:
     name: route3d-visualizer
     runtime: node
     plan: free
-    buildCommand: npm install && npm run build
+    buildCommand: npm install
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
         value: production
+      - key: SERVE_FRONTEND
+        value: "false"
       - key: ALLOW_PUBLIC_REGISTRATION
         value: "false"
       - key: ENABLE_DEMO_LOGIN
@@ -30,8 +32,6 @@ services:
       - key: JWT_SECRET
         generateValue: true
       - key: MONGODB_URI
-        sync: false
-      - key: VITE_MAPBOX_TOKEN
         sync: false
       - key: CORS_ALLOWED_ORIGINS
         sync: false

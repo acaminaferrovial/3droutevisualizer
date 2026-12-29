@@ -971,7 +971,7 @@ function setupElevationCanvasHover() {
 }
 
 // ================= CARGA DE ACTIVIDAD EN EL VISOR 3D =================
-async function loadActivityIntoViewer(activityId) {
+async function loadActivityIntoViewer(activityId, { pushHistory = true } = {}) {
   try {
     const res = await apiFetch(`/api/activities/${activityId}`);
     const data = await res.json();
@@ -1241,7 +1241,13 @@ async function loadActivityIntoViewer(activityId) {
       finishMarker = new mapboxgl.Marker({ element: finishEl }).setLngLat([endCoord[0], endCoord[1]]).addTo(map);
     }
 
-    switchTab('viewer');
+    switchTab('viewer', { pushHistory: false });
+    if (pushHistory && currentActivity?._id) {
+      const targetPath = `/actividades/${encodeURIComponent(currentActivity._id)}`;
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({ tab: 'viewer', activityId: currentActivity._id }, '', targetPath);
+      }
+    }
 
     // Esperar a que la pestaña sea visible para dimensionar bien canvas y mapa y hacer zoom exacto a la ruta
     const applyRouteAndZoom = () => {
@@ -1409,6 +1415,34 @@ function highlightSegmentOnMap(seg, flyToSegment = true) {
   }
 }
 
+function renderSegmentEffortRows(efforts = [], limit = 4) {
+  return efforts
+    .slice(0, limit)
+    .map((ef, idx) => {
+      const dateStr = ef.date
+        ? new Date(ef.date).toLocaleDateString('es-ES', { day: '2-digit', month: 'short', year: 'numeric' })
+        : '';
+      const metaParts = [dateStr, ef.activityTitle || ''].filter(Boolean);
+      const metaLine =
+        metaParts.length > 0
+          ? `<div style="font-size: 11px; color: var(--text-muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px;">${metaParts.join(' · ')}</div>`
+          : '';
+      return `
+        <div class="segment-lb-row" style="align-items: flex-start;">
+          <div class="segment-lb-user" style="min-width: 0;">
+            <span class="kom-rank-badge ${idx === 0 ? 'is-kom' : ''}">${idx === 0 ? 'KOM #1' : `#${idx + 1}`}</span>
+            <div style="min-width: 0;">
+              <div>${ef.userName}${ef.bikeName ? ` · ${ef.bikeName}` : ''}</div>
+              ${metaLine}
+            </div>
+          </div>
+          <span class="segment-lb-time" style="white-space: nowrap;">${formatDuration(ef.elapsedTime)} (${ef.averageSpeed} km/h)</span>
+        </div>
+      `;
+    })
+    .join('');
+}
+
 async function loadSegmentsForCurrentActivity(activityId) {
   const container = document.getElementById('segments-list-container');
   if (!container) return;
@@ -1444,20 +1478,7 @@ function renderSegmentsList() {
         efforts.length > 0
           ? `
             <div class="segment-leaderboard">
-              ${efforts
-            .slice(0, 4)
-            .map(
-              (ef, idx) => `
-                  <div class="segment-lb-row">
-                    <div class="segment-lb-user">
-                      <span class="kom-rank-badge ${idx === 0 ? 'is-kom' : ''}">${idx === 0 ? 'KOM #1' : `#${idx + 1}`}</span>
-                      <span>${ef.userName}${ef.bikeName ? ` · ${ef.bikeName}` : ''}</span>
-                    </div>
-                    <span class="segment-lb-time">${formatDuration(ef.elapsedTime)} (${ef.averageSpeed} km/h)</span>
-                  </div>
-                `
-            )
-            .join('')}
+              ${renderSegmentEffortRows(efforts, 4)}
             </div>
           `
           : '';
@@ -2171,20 +2192,7 @@ function renderAllSegmentsInZone() {
         efforts.length > 0
           ? `
             <div class="segment-leaderboard">
-              ${efforts
-            .slice(0, 3)
-            .map(
-              (ef, idx) => `
-                  <div class="segment-lb-row">
-                    <div class="segment-lb-user">
-                      <span class="kom-rank-badge ${idx === 0 ? 'is-kom' : ''}">${idx === 0 ? 'KOM #1' : `#${idx + 1}`}</span>
-                      <span>${ef.userName}${ef.bikeName ? ` · ${ef.bikeName}` : ''}</span>
-                    </div>
-                    <span class="segment-lb-time">${formatDuration(ef.elapsedTime)} (${ef.averageSpeed} km/h)</span>
-                  </div>
-                `
-            )
-            .join('')}
+              ${renderSegmentEffortRows(efforts, 5)}
             </div>
           `
           : `<span style="font-size: 11px; color: var(--text-muted);">Sin tiempos registrados aún en este tramo</span>`;
@@ -5824,10 +5832,48 @@ async function checkBackendHealth() {
 }
 
 // ================= TABS (PROTEGIDAS POR SESIÓN) =================
-function switchTab(tabName) {
+const TAB_TO_PATH = {
+  activities: '/actividades',
+  planner: '/planificador',
+  segments: '/segmentos',
+  lab: '/presiones',
+  stats: '/estadisticas',
+  profile: '/perfil'
+};
+
+const PATH_TO_TAB = {
+  '/': 'activities',
+  '/actividades': 'activities',
+  '/planificador': 'planner',
+  '/segmentos': 'segments',
+  '/presiones': 'lab',
+  '/estadisticas': 'stats',
+  '/perfil': 'profile'
+};
+
+function navigateFromUrl(pathname = window.location.pathname) {
+  const clean = String(pathname || '/').replace(/\/+$/, '') || '/';
+  const activityMatch = clean.match(/^\/actividades\/([^/]+)$/);
+  if (activityMatch) {
+    const activityId = decodeURIComponent(activityMatch[1]);
+    loadActivityIntoViewer(activityId, { pushHistory: false });
+    return;
+  }
+  const tab = PATH_TO_TAB[clean] || 'activities';
+  switchTab(tab, { pushHistory: false });
+}
+
+function switchTab(tabName, { pushHistory = true } = {}) {
   if (!currentUser || !getAuthToken()) {
     showAuthScreen(true);
     return;
+  }
+
+  if (pushHistory && TAB_TO_PATH[tabName]) {
+    const nextPath = TAB_TO_PATH[tabName];
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({ tab: tabName }, '', nextPath);
+    }
   }
 
   document.querySelectorAll('.nav-tab').forEach((t) => {
@@ -6981,7 +7027,7 @@ async function initAuthAndProfile() {
         if (data.success && data.token) {
           setAuthSession(data.token, data.user);
           showAuthScreen(false);
-          switchTab('activities');
+          navigateFromUrl(window.location.pathname);
           loadAllUserData();
         } else {
           showError(data.error || 'Credenciales incorrectas');
@@ -7335,7 +7381,7 @@ async function initAuthAndProfile() {
           }
           return;
         }
-        switchTab('activities');
+        navigateFromUrl(window.location.pathname);
         loadAllUserData();
         return;
       }
@@ -7369,6 +7415,62 @@ document.addEventListener('DOMContentLoaded', () => {
   document.querySelectorAll('.nav-tab').forEach((tab) => {
     tab.addEventListener('click', () => switchTab(tab.dataset.tab));
   });
+
+  window.addEventListener('popstate', () => {
+    if (currentUser && getAuthToken()) {
+      navigateFromUrl(window.location.pathname);
+    }
+  });
+
+  const recalcSegBtn = document.getElementById('recalculate-segments-btn');
+  if (recalcSegBtn) {
+    recalcSegBtn.addEventListener('click', async () => {
+      recalcSegBtn.disabled = true;
+      recalcSegBtn.innerText = 'Recalculando…';
+      try {
+        const res = await apiFetch('/api/segments/recalculate', { method: 'POST' });
+        const data = await res.json();
+        if (data.success) {
+          await loadAllSegmentsForZone();
+        } else {
+          alert(data.error || 'No se pudieron recalcular los segmentos');
+        }
+      } catch (err) {
+        alert('Error recalculando segmentos: ' + err.message);
+      } finally {
+        recalcSegBtn.disabled = false;
+        recalcSegBtn.innerText = 'Recalcular';
+      }
+    });
+  }
+
+  // Menú desplegable unificado de importación / sincronización
+  const importDropdown = document.getElementById('import-dropdown');
+  const importToggle = document.getElementById('import-dropdown-toggle');
+  const importMenu = document.getElementById('import-dropdown-menu');
+  const closeImportMenu = () => {
+    if (importMenu) importMenu.style.display = 'none';
+    if (importToggle) importToggle.setAttribute('aria-expanded', 'false');
+  };
+  if (importToggle && importMenu) {
+    importToggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const isOpen = importMenu.style.display !== 'none';
+      importMenu.style.display = isOpen ? 'none' : 'flex';
+      importToggle.setAttribute('aria-expanded', isOpen ? 'false' : 'true');
+    });
+    importMenu.querySelectorAll('.import-dropdown-item').forEach((item) => {
+      item.addEventListener('click', () => closeImportMenu());
+    });
+    document.addEventListener('click', (e) => {
+      if (importDropdown && !importDropdown.contains(e.target)) {
+        closeImportMenu();
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeImportMenu();
+    });
+  }
 
   const sportChips = document.querySelectorAll('#sport-filters .filter-chip');
   sportChips.forEach((chip) => {

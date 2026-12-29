@@ -24,53 +24,123 @@ export function classifyClimbCategory(distanceMeters, avgGrade) {
 }
 
 /**
- * Comprueba si una actividad pasa por las coordenadas de inicio y fin de un segmento (tolerancia ~180m)
- * y calcula el esfuerzo (tiempo y velocidad media) en ese tramo
+ * Comprueba si una actividad pasa por las coordenadas de inicio -> medio -> fin de un segmento
+ * en el sentido correcto y con longitud coherente, calculando tiempo y velocidad desde los parciales reales.
  */
-export function matchActivityToSegment(activity, startCoord, endCoord, segDistanceMeters) {
+export function matchActivityToSegment(activity, startCoord, endCoord, segDistanceMeters, segCoordinates = null) {
   const feature = activity?.geojson?.features?.find(
     (f) => f.geometry?.type === 'LineString' || f.geometry?.type === 'MultiLineString'
   );
   if (!feature) return null;
 
   const coords =
-    feature.geometry.type === 'MultiLineString' ? feature.geometry.coordinates[0] : feature.geometry.coordinates;
+    feature.geometry.type === 'MultiLineString' ? feature.geometry.coordinates.flat() : feature.geometry.coordinates;
   if (!coords || coords.length < 2) return null;
+
+  // Distancia acumulada real en metros a lo largo del track
+  const cumDist = new Float64Array(coords.length);
+  for (let i = 1; i < coords.length; i++) {
+    const step = turf.distance(
+      turf.point([coords[i - 1][0], coords[i - 1][1]]),
+      turf.point([coords[i][0], coords[i][1]]),
+      { units: 'meters' }
+    );
+    cumDist[i] = cumDist[i - 1] + (Number.isFinite(step) ? step : 0);
+  }
 
   const startPt = turf.point([startCoord[0], startCoord[1]]);
   const endPt = turf.point([endCoord[0], endCoord[1]]);
+  const midCoord =
+    Array.isArray(segCoordinates) && segCoordinates.length >= 3
+      ? segCoordinates[Math.floor(segCoordinates.length / 2)]
+      : null;
+  const midPt = midCoord ? turf.point([midCoord[0], midCoord[1]]) : null;
 
-  let bestStartIdx = -1;
-  let bestStartDist = Infinity;
+  // Encontrar todos los pasos cercanos al inicio (mínimos locales <= 160m)
+  const startPasses = [];
+  let inStartZone = false;
+  let curMinDist = Infinity;
+  let curMinIdx = -1;
   for (let i = 0; i < coords.length; i++) {
     const d = turf.distance(startPt, turf.point([coords[i][0], coords[i][1]]), { units: 'meters' });
-    if (d < bestStartDist) {
-      bestStartDist = d;
-      bestStartIdx = i;
+    if (d <= 160) {
+      inStartZone = true;
+      if (d < curMinDist) {
+        curMinDist = d;
+        curMinIdx = i;
+      }
+    } else if (inStartZone) {
+      startPasses.push({ idx: curMinIdx, dist: curMinDist });
+      inStartZone = false;
+      curMinDist = Infinity;
+      curMinIdx = -1;
     }
   }
+  if (inStartZone && curMinIdx !== -1) startPasses.push({ idx: curMinIdx, dist: curMinDist });
 
-  if (bestStartDist > 220 || bestStartIdx === -1) return null;
+  if (startPasses.length === 0) return null;
 
-  let bestEndIdx = -1;
-  let bestEndDist = Infinity;
-  for (let i = bestStartIdx + 1; i < coords.length; i++) {
+  // Encontrar todos los pasos cercanos al final (mínimos locales <= 160m)
+  const endPasses = [];
+  let inEndZone = false;
+  curMinDist = Infinity;
+  curMinIdx = -1;
+  for (let i = 0; i < coords.length; i++) {
     const d = turf.distance(endPt, turf.point([coords[i][0], coords[i][1]]), { units: 'meters' });
-    if (d < bestEndDist) {
-      bestEndDist = d;
-      bestEndIdx = i;
+    if (d <= 160) {
+      inEndZone = true;
+      if (d < curMinDist) {
+        curMinDist = d;
+        curMinIdx = i;
+      }
+    } else if (inEndZone) {
+      endPasses.push({ idx: curMinIdx, dist: curMinDist });
+      inEndZone = false;
+      curMinDist = Infinity;
+      curMinIdx = -1;
+    }
+  }
+  if (inEndZone && curMinIdx !== -1) endPasses.push({ idx: curMinIdx, dist: curMinDist });
+
+  if (endPasses.length === 0) return null;
+
+  const minExpectedDist = segDistanceMeters * 0.7;
+  const maxExpectedDist = Math.max(segDistanceMeters * 1.35, segDistanceMeters + 250);
+
+  let bestPair = null;
+  let bestScore = Infinity;
+
+  for (const sp of startPasses) {
+    for (const ep of endPasses) {
+      if (ep.idx <= sp.idx) continue;
+      const trackSpan = cumDist[ep.idx] - cumDist[sp.idx];
+      if (trackSpan < minExpectedDist || trackSpan > maxExpectedDist) continue;
+
+      // Verificar sentido pasando por el punto medio del segmento
+      if (midPt) {
+        let minMidDist = Infinity;
+        for (let k = sp.idx; k <= ep.idx; k++) {
+          const dm = turf.distance(midPt, turf.point([coords[k][0], coords[k][1]]), { units: 'meters' });
+          if (dm < minMidDist) minMidDist = dm;
+        }
+        if (minMidDist > 200) continue;
+      }
+
+      const lenDiff = Math.abs(trackSpan - segDistanceMeters);
+      const score = sp.dist + ep.dist + lenDiff * 0.5;
+      if (score < bestScore) {
+        bestScore = score;
+        bestPair = { startIdx: sp.idx, endIdx: ep.idx };
+      }
     }
   }
 
-  if (bestEndDist > 220 || bestEndIdx <= bestStartIdx) return null;
+  if (!bestPair) return null;
 
-  // Estimar velocidad y tiempo en ese tramo a partir de los splits o la media de la actividad
-  const totalPts = coords.length;
-  const startRatio = bestStartIdx / Math.max(1, totalPts - 1);
-  const endRatio = bestEndIdx / Math.max(1, totalPts - 1);
-  const actDistKm = (activity.distance || 1000) / 1000;
-  const approxStartKm = Math.floor(startRatio * actDistKm) + 1;
-  const approxEndKm = Math.ceil(endRatio * actDistKm) + 1;
+  const startKm = cumDist[bestPair.startIdx] / 1000;
+  const endKm = cumDist[bestPair.endIdx] / 1000;
+  const approxStartKm = Math.max(1, Math.floor(startKm) + 1);
+  const approxEndKm = Math.max(approxStartKm, Math.ceil(endKm));
 
   let avgSpeedKmh = activity.averageSpeed || 20;
   if (activity.splits && activity.splits.length > 0) {
@@ -94,6 +164,33 @@ export function matchActivityToSegment(activity, startCoord, endCoord, segDistan
 }
 
 /**
+ * Actualiza automáticamente los esfuerzos de los segmentos del usuario cuando sube/sincroniza una nueva ruta.
+ */
+export async function syncSegmentsForActivity(activity, userName = 'Ciclista') {
+  if (!activity?._id || !activity?.userId) return;
+  const segFilter = buildOwnershipFilter('segments', activity.userId, 'createdBy');
+  const segments = await Segment.find(segFilter);
+  for (const seg of segments) {
+    const alreadyExists = (seg.efforts || []).some((e) => String(e.activityId) === String(activity._id));
+    if (alreadyExists) continue;
+    const m = matchActivityToSegment(activity, seg.startCoord, seg.endCoord, seg.distanceMeters, seg.coordinates);
+    if (m) {
+      seg.efforts.push({
+        activityId: activity._id,
+        activityTitle: activity.title || '',
+        userId: activity.userId,
+        userName,
+        bikeName: activity.gear || '',
+        date: activity.startDate || new Date(),
+        ...m
+      });
+      seg.efforts.sort((a, b) => a.elapsedTime - b.elapsedTime);
+      await seg.save();
+    }
+  }
+}
+
+/**
  * GET /api/segments
  * Lista todos los segmentos (o los que coinciden con una actividad concreta si se pasa ?activityId=...)
  */
@@ -104,12 +201,39 @@ router.get('/', async (req, res) => {
     const isPrivateSegments = SECURITY_CONFIG.dataPrivacy.segments === 'private';
 
     const rawSegments = await Segment.find(segmentOwnerFilter).sort({ createdAt: -1 }).lean();
-    const allSegments = rawSegments.map((seg) => ({
-      ...seg,
-      efforts: isPrivateSegments
+
+    // Enriquecer esfuerzos antiguos que no tuvieran activityTitle guardado
+    const missingActIds = new Set();
+    for (const seg of rawSegments) {
+      for (const ef of seg.efforts || []) {
+        if (!ef.activityTitle && ef.activityId) missingActIds.add(String(ef.activityId));
+      }
+    }
+    const actTitleMap = new Map();
+    if (missingActIds.size > 0) {
+      const acts = await Activity.find({ _id: { $in: [...missingActIds] } })
+        .select('title startDate')
+        .lean();
+      acts.forEach((a) => actTitleMap.set(String(a._id), a));
+    }
+
+    const allSegments = rawSegments.map((seg) => {
+      const filteredEfforts = (isPrivateSegments
         ? (seg.efforts || []).filter((e) => String(e.userId) === String(req.user._id))
         : seg.efforts || []
-    }));
+      ).map((ef) => {
+        const fallbackAct = ef.activityId ? actTitleMap.get(String(ef.activityId)) : null;
+        return {
+          ...ef,
+          activityTitle: ef.activityTitle || fallbackAct?.title || '',
+          date: ef.date || fallbackAct?.startDate || null
+        };
+      });
+      return {
+        ...seg,
+        efforts: filteredEfforts.sort((a, b) => a.elapsedTime - b.elapsedTime)
+      };
+    });
 
     if (!activityId) {
       return res.json({ success: true, segments: allSegments });
@@ -120,11 +244,17 @@ router.get('/', async (req, res) => {
       return res.status(404).json({ success: false, error: 'Actividad no encontrada' });
     }
 
-    // Filtrar segmentos que pertenecen a esta ruta o cuyo trazado pasa por ella
+    // Filtrar segmentos que pertenecen a esta ruta o cuyo trazado pasa por ella en el sentido correcto
     const matchedSegments = [];
     for (const seg of allSegments) {
       const isSource = seg.sourceActivityId && String(seg.sourceActivityId) === String(activity._id);
-      const match = matchActivityToSegment(activity, seg.startCoord, seg.endCoord, seg.distanceMeters);
+      const match = matchActivityToSegment(
+        activity,
+        seg.startCoord,
+        seg.endCoord,
+        seg.distanceMeters,
+        seg.coordinates
+      );
 
       if (isSource || match) {
         // Ordenar clasificación por menor tiempo (KOM primero)
@@ -280,10 +410,17 @@ router.post('/', async (req, res) => {
 
     const efforts = [];
     for (const act of allActivities) {
-      const m = matchActivityToSegment(act, sliceCoords[0], sliceCoords[sliceCoords.length - 1], distanceMeters);
+      const m = matchActivityToSegment(
+        act,
+        sliceCoords[0],
+        sliceCoords[sliceCoords.length - 1],
+        distanceMeters,
+        sliceCoords
+      );
       if (m) {
         efforts.push({
           activityId: act._id,
+          activityTitle: act.title || '',
           userId: act.userId?._id || act.userId,
           userName: act.userId?.name || req.user.name,
           bikeName: act.gear || '',
@@ -317,6 +454,49 @@ router.post('/', async (req, res) => {
     res.status(201).json({ success: true, segment });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * POST /api/segments/recalculate
+ * Recalcula los esfuerzos de todos los segmentos del usuario con la detección direccional mejorada
+ */
+router.post('/recalculate', async (req, res) => {
+  try {
+    const segFilter = buildOwnershipFilter('segments', req.user._id, 'createdBy');
+    const activityScope = buildOwnershipFilter('routes', req.user._id, 'userId');
+    const [segments, activities] = await Promise.all([
+      Segment.find(segFilter),
+      Activity.find(activityScope)
+        .populate('userId', 'name')
+        .select('userId title type gear startDate distance movingTime averageSpeed averageWatts averageHeartrate splits geojson')
+        .lean()
+    ]);
+
+    for (const seg of segments) {
+      const newEfforts = [];
+      for (const act of activities) {
+        const m = matchActivityToSegment(act, seg.startCoord, seg.endCoord, seg.distanceMeters, seg.coordinates);
+        if (m) {
+          newEfforts.push({
+            activityId: act._id,
+            activityTitle: act.title || '',
+            userId: act.userId?._id || act.userId,
+            userName: act.userId?.name || req.user.name,
+            bikeName: act.gear || '',
+            date: act.startDate || new Date(),
+            ...m
+          });
+        }
+      }
+      newEfforts.sort((a, b) => a.elapsedTime - b.elapsedTime);
+      seg.efforts = newEfforts;
+      await seg.save();
+    }
+
+    res.json({ success: true, recalculatedCount: segments.length });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 

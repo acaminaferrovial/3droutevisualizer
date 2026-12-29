@@ -5,6 +5,7 @@ import { parseFIT } from './fitParser.js';
 import { computeFileHash, extractStartCoordFromGeojson, findDuplicateActivity, isDateInRange } from './deduplicator.js';
 import Activity from '../models/Activity.js';
 import Gear from '../models/Gear.js';
+import { syncSegmentsForActivity } from '../routes/segments.js';
 
 /**
  * Parser CSV sencillo que respeta comillas dobles (formato exacto de activities.csv de Strava)
@@ -196,6 +197,7 @@ export async function parseActivityFileBuffer(rawBuffer, originalName, meta = {}
         }
 
         const created = await Activity.create(candidate);
+      await syncSegmentsForActivity(created).catch(() => {});
         acceptedBatchMeta.push({
           title: created.title,
           startDate: created.startDate,

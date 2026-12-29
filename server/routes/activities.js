@@ -5,6 +5,7 @@ import Gear from '../models/Gear.js';
 import { parseGPX } from '../utils/gpxParser.js';
 import { parseActivityFileBuffer, importHistoryFiles, importGarminFolderFiles } from '../utils/stravaImporter.js';
 import { syncUserIntervalsActivities } from '../utils/intervalsSync.js';
+import { syncSegmentsForActivity } from './segments.js';
 import { computeFileHash, extractStartCoordFromGeojson, findDuplicateActivity } from '../utils/deduplicator.js';
 import { decryptSecret } from '../utils/auth.js';
 import User from '../models/User.js';
@@ -381,6 +382,7 @@ router.post('/upload-gpx', upload.single('gpxFile'), async (req, res) => {
 
     const activity = new Activity(parsedData);
     await activity.save();
+    await syncSegmentsForActivity(activity, req.user.name || 'Ciclista').catch(() => {});
 
     res.status(201).json({
       success: true,

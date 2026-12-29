@@ -3,6 +3,7 @@ import mongoose from 'mongoose';
 const SegmentEffortSchema = new mongoose.Schema(
   {
     activityId: { type: mongoose.Schema.Types.ObjectId, ref: 'Activity' },
+    activityTitle: { type: String, default: '' },
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     userName: { type: String, default: 'Ciclista' },
     bikeName: { type: String, default: '' },

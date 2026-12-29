@@ -108,26 +108,35 @@
             <h1 class="page-title">Rutas en Bicicleta</h1>
             <p class="page-subtitle" id="activities-count">Tus salidas y entrenamientos de ciclismo</p>
           </div>
-          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-            <button id="sync-intervals-btn" class="btn btn-secondary" type="button"
-              title="Sincronizar salidas nuevas desde Intervals.icu">
-              Sincronizar Intervals.icu
-            </button>
-            <button id="open-garmin-sync-modal-btn" class="btn btn-secondary" type="button">
-              Sincronizar Garmin (PC)
-            </button>
-            <button id="open-import-history-modal-btn" class="btn btn-secondary" type="button">
-              Importar historial de Strava
-            </button>
-            <button id="open-upload-modal-btn" class="btn btn-primary" type="button">
+          <div class="import-dropdown" id="import-dropdown">
+            <button id="import-dropdown-toggle" class="btn btn-primary" type="button" aria-haspopup="true"
+              aria-expanded="false">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                 <polyline points="17 8 12 3 7 8" />
                 <line x1="12" y1="3" x2="12" y2="15" />
               </svg>
-              <span>Subir actividad (GPX / FIT)</span>
+              <span>Importar / Sincronizar</span>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
+                stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="6 9 12 15 18 9" />
+              </svg>
             </button>
+            <div class="import-dropdown-menu" id="import-dropdown-menu" role="menu" style="display: none;">
+              <button id="open-upload-modal-btn" class="import-dropdown-item" type="button" role="menuitem">
+                <span>Subir actividad (GPX / FIT)</span>
+              </button>
+              <button id="open-garmin-sync-modal-btn" class="import-dropdown-item" type="button" role="menuitem">
+                <span>Sincronizar Garmin (PC)</span>
+              </button>
+              <button id="sync-intervals-btn" class="import-dropdown-item" type="button" role="menuitem">
+                <span>Sincronizar Intervals.icu</span>
+              </button>
+              <button id="open-import-history-modal-btn" class="import-dropdown-item" type="button" role="menuitem">
+                <span>Importar historial de Strava</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -539,7 +548,11 @@
           <div class="analysis-section">
             <div class="section-title-row">
               <h3>Segmentos guardados</h3>
-              <span class="profile-hover-info" id="all-segments-count">0 segmentos</span>
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span class="profile-hover-info" id="all-segments-count">0 segmentos</span>
+                <button type="button" class="btn btn-secondary btn-xs" id="recalculate-segments-btn"
+                  title="Recalcular tiempos y sentidos con todas tus rutas">Recalcular</button>
+              </div>
             </div>
             <div id="all-segments-list" class="segments-list-container">
               <p class="maint-empty">Cargando segmentos…</p>

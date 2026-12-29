@@ -1,5 +1,6 @@
 import Activity from '../models/Activity.js';
 import Gear from '../models/Gear.js';
+import { syncSegmentsForActivity } from '../routes/segments.js';
 import { computeFileHash, extractStartCoordFromGeojson, findDuplicateActivity, isDateInRange } from './deduplicator.js';
 import { parseActivityFileBuffer } from './stravaImporter.js';
 
@@ -282,6 +283,7 @@ export async function syncUserIntervalsActivities(
       }
 
       const created = await Activity.create(candidate);
+      await syncSegmentsForActivity(created).catch(() => {});
       existingIds.add(extId);
       imported.push({
         _id: created._id,

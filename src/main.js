@@ -57,9 +57,12 @@ let routeDistanceKm = 0;
 let isPlaying = false;
 let is3DMode = false;
 let currentDistanceKm = 0;
-let playbackSpeed = 0; // km por frame
+let playbackSpeed = 0; // km por segundo (independiente de Hz del monitor)
 let speedMultiplier = 1;
 let animationFrame = null;
+let lastAnimTime = 0;
+let smoothedBearing = null;
+let smoothedCenter = null;
 let athleteMarker = null;
 let startMarker = null;
 let finishMarker = null;
@@ -665,16 +668,37 @@ function updateCameraAndHUD() {
   const currentPoint = turf.along(lineToFollow, currentDistanceKm, { units: 'kilometers' });
   const coords = currentPoint.geometry.coordinates;
 
-  const lookAheadDist = Math.min(currentDistanceKm + 0.05, routeDistanceKm);
-  const nextPoint = turf.along(lineToFollow, lookAheadDist, { units: 'kilometers' });
-  const bearing = turf.bearing(currentPoint, nextPoint);
+  // Look-ahead amplio (200 m y 500 m) para evitar saltos bruscos en curvas cerradas o zigzags GPS
+  const pMid = turf.along(lineToFollow, Math.min(currentDistanceKm + 0.2, routeDistanceKm), { units: 'kilometers' });
+  const pFar = turf.along(lineToFollow, Math.min(currentDistanceKm + 0.5, routeDistanceKm), { units: 'kilometers' });
+  const rawBearing =
+    currentDistanceKm + 0.05 < routeDistanceKm
+      ? turf.bearing(currentPoint, pFar.geometry.coordinates[0] !== coords[0] ? pFar : pMid)
+      : smoothedBearing ?? 0;
+
+  if (smoothedBearing === null || !isPlaying) {
+    smoothedBearing = rawBearing;
+  } else {
+    // Interpolación por el ángulo más corto (evita giros de 360° y suaviza las curvas)
+    const diff = ((rawBearing - smoothedBearing + 540) % 360) - 180;
+    smoothedBearing += diff * 0.035;
+  }
+
+  if (smoothedCenter === null || !isPlaying) {
+    smoothedCenter = [coords[0], coords[1]];
+  } else {
+    smoothedCenter = [
+      smoothedCenter[0] + (coords[0] - smoothedCenter[0]) * 0.12,
+      smoothedCenter[1] + (coords[1] - smoothedCenter[1]) * 0.12
+    ];
+  }
 
   if (map) {
     map.jumpTo({
-      center: coords,
-      bearing,
-      pitch: is3DMode ? 70 : 0,
-      zoom: is3DMode ? 15.5 : Math.max(map.getZoom(), 13.5)
+      center: smoothedCenter,
+      bearing: is3DMode ? smoothedBearing : 0,
+      pitch: is3DMode ? 65 : 0,
+      zoom: is3DMode ? 15.2 : Math.max(map.getZoom(), 13.5)
     });
     athleteMarker.setLngLat(coords).addTo(map);
   }
@@ -726,13 +750,17 @@ function updateHUD(currentAlt) {
   }
 }
 
-function animate() {
+function animate(now = performance.now()) {
   if (!isPlaying) return;
 
-  currentDistanceKm += playbackSpeed * speedMultiplier;
+  const dt = lastAnimTime ? Math.min(0.05, Math.max(0.001, (now - lastAnimTime) / 1000)) : 1 / 60;
+  lastAnimTime = now;
+
+  currentDistanceKm += playbackSpeed * speedMultiplier * dt;
   if (currentDistanceKm >= routeDistanceKm) {
     currentDistanceKm = routeDistanceKm;
     isPlaying = false;
+    lastAnimTime = 0;
     setPlayButtonState(false);
     updateCameraAndHUD();
     return;
@@ -751,13 +779,17 @@ function togglePlayback() {
   if (isPlaying) {
     if (currentDistanceKm >= routeDistanceKm) {
       currentDistanceKm = 0;
+      smoothedBearing = null;
+      smoothedCenter = null;
     }
     if (!is3DMode) {
       set3DMode(true);
     }
     if (animationFrame) cancelAnimationFrame(animationFrame);
-    animate();
+    lastAnimTime = performance.now();
+    animationFrame = requestAnimationFrame(animate);
   } else {
+    lastAnimTime = 0;
     if (animationFrame) cancelAnimationFrame(animationFrame);
   }
 }
@@ -961,8 +993,12 @@ async function loadActivityIntoViewer(activityId) {
           ? { type: 'Feature', geometry: { type: 'LineString', coordinates: feature.geometry.coordinates[0] } }
           : feature;
       routeDistanceKm = turf.length(lineToFollow, { units: 'kilometers' });
-      playbackSpeed = routeDistanceKm / 1600;
+      // ~180 s (3 min) por ruta completa en 1×, independiente de los Hz del monitor
+      playbackSpeed = Math.max(0.04, routeDistanceKm / 180);
       currentDistanceKm = 0;
+      smoothedBearing = null;
+      smoothedCenter = null;
+      lastAnimTime = 0;
     }
 
     // Panel lateral
@@ -973,12 +1009,151 @@ async function loadActivityIntoViewer(activityId) {
     document.getElementById('detail-title').innerText = currentActivity.title;
     document.getElementById('detail-date').innerText = formatDate(currentActivity.startDate);
 
+    const movingSec = Number(currentActivity.movingTime || 0);
+    const elapsedSec = Math.max(movingSec, Number(currentActivity.elapsedTime || movingSec));
+    const pausedSec = Math.max(0, elapsedSec - movingSec);
+    const gainM = Math.round(currentActivity.totalElevationGain || 0);
+    const lossM = Math.round(currentActivity.totalElevationLoss || 0);
+
+    const elevPts = Array.isArray(currentActivity.elevationProfile) ? currentActivity.elevationProfile : [];
+    let minAlt = null;
+    let maxAlt = null;
+    let maxPosGrade = null;
+    let maxNegGrade = null;
+    for (const pt of elevPts) {
+      if (typeof pt.elevation === 'number' && Number.isFinite(pt.elevation)) {
+        minAlt = minAlt === null ? pt.elevation : Math.min(minAlt, pt.elevation);
+        maxAlt = maxAlt === null ? pt.elevation : Math.max(maxAlt, pt.elevation);
+      }
+      if (typeof pt.grade === 'number' && Number.isFinite(pt.grade)) {
+        maxPosGrade = maxPosGrade === null ? pt.grade : Math.max(maxPosGrade, pt.grade);
+        maxNegGrade = maxNegGrade === null ? pt.grade : Math.min(maxNegGrade, pt.grade);
+      }
+    }
+
+    const vam = movingSec > 0 && gainM > 0 ? Math.round((gainM / movingSec) * 3600) : 0;
+
     document.getElementById('detail-distance').innerHTML = `${formatDistance(currentActivity.distance)} <small>km</small>`;
-    document.getElementById('detail-time').innerText = formatDuration(currentActivity.movingTime);
-    document.getElementById('detail-elevation').innerHTML = `+${currentActivity.totalElevationGain || 0} <small>m</small>`;
-    document.getElementById('detail-avg-speed').innerHTML = formatPaceOrSpeed(currentActivity.averageSpeed, currentActivity.type);
-    document.getElementById('detail-max-speed').innerHTML = `${(currentActivity.maxSpeed || 0).toFixed(1)} <small>km/h</small>`;
-    document.getElementById('detail-calories').innerHTML = `${currentActivity.calories || 0} <small>kcal</small>`;
+    document.getElementById('detail-time').innerHTML =
+      elapsedSec > movingSec + 30
+        ? `${formatDuration(movingSec)} <small>/ ${formatDuration(elapsedSec)}</small>`
+        : formatDuration(movingSec);
+    document.getElementById('detail-elevation').innerHTML = `+${gainM} <small>/ -${lossM} m</small>`;
+
+    const altRangeEl = document.getElementById('detail-alt-range');
+    if (altRangeEl) {
+      altRangeEl.innerHTML =
+        minAlt !== null && maxAlt !== null
+          ? `${Math.round(minAlt)} <small>–</small> ${Math.round(maxAlt)} <small>m</small>`
+          : '-- <small>m</small>';
+    }
+
+    const gradeVamEl = document.getElementById('detail-grade-vam');
+    if (gradeVamEl) {
+      const gradeTxt = maxPosGrade !== null ? `${maxPosGrade.toFixed(1)}%` : '--';
+      const vamTxt = vam > 0 ? `${vam} m/h` : '--';
+      gradeVamEl.innerHTML = `${gradeTxt} <small>· ${vamTxt}</small>`;
+    }
+
+    const avgSpeedMov = Number(currentActivity.averageSpeed || 0);
+    const distKmVal = Number(currentActivity.distance || 0) / 1000;
+    const avgSpeedTotal = elapsedSec > 0 && distKmVal > 0 ? distKmVal / (elapsedSec / 3600) : avgSpeedMov;
+    const maxSpeedVal = Number(currentActivity.maxSpeed || 0);
+
+    document.getElementById('detail-avg-speed').innerHTML = `${avgSpeedMov.toFixed(1)} <small>/ ${avgSpeedTotal.toFixed(1)} km/h</small>`;
+    const maxSpeedEl = document.getElementById('detail-max-speed');
+    if (maxSpeedEl) {
+      maxSpeedEl.innerHTML = `${maxSpeedVal.toFixed(1)} <small>km/h</small>`;
+    }
+
+    const rawCal = Math.round(currentActivity.calories || 0);
+    const estCal = Math.round(distKmVal * 28 + gainM * 0.15);
+    const displayCal = rawCal > 0 ? rawCal : estCal;
+    const kcalPerHour = movingSec > 0 && displayCal > 0 ? Math.round((displayCal / movingSec) * 3600) : 0;
+    document.getElementById('detail-calories').innerHTML = `${rawCal > 0 ? '' : '~'}${displayCal} <small>kcal${kcalPerHour > 0 ? ` · ${kcalPerHour}/h` : ''}</small>`;
+
+    // Sección Análisis y destacados
+    const hlSection = document.getElementById('detail-highlights-section');
+    const hlGrid = document.getElementById('detail-highlights-grid');
+    const sourceBadge = document.getElementById('detail-source-badge');
+    if (hlSection && hlGrid) {
+      const splitsArr = Array.isArray(currentActivity.splits) ? currentActivity.splits : [];
+      const fastestSplit = splitsArr.reduce(
+        (best, s) => (!best || (s.averageSpeed || 0) > (best.averageSpeed || 0) ? s : best),
+        null
+      );
+      const hardestSplit = splitsArr.reduce(
+        (best, s) => (!best || (s.elevationDifference || 0) > (best.elevationDifference || 0) ? s : best),
+        null
+      );
+
+      const featureCoords =
+        feature && feature.geometry.type === 'MultiLineString'
+          ? feature.geometry.coordinates.flat()
+          : feature && feature.geometry.type === 'LineString'
+            ? feature.geometry.coordinates
+            : [];
+      let routeShapeLabel = 'Lineal';
+      if (featureCoords.length >= 2) {
+        const firstPt = featureCoords[0];
+        const lastPt = featureCoords[featureCoords.length - 1];
+        const gapKm = turf.distance(turf.point(firstPt), turf.point(lastPt), { units: 'kilometers' });
+        routeShapeLabel = gapKm <= 0.45 ? 'Circular' : `Lineal (${gapKm.toFixed(1)} km entre inicio/fin)`;
+      }
+
+      const sourceLabels = {
+        intervals: 'Intervals.icu',
+        garmin: 'Garmin FIT',
+        strava: 'Strava ZIP',
+        manual: 'Archivo GPX/FIT'
+      };
+      if (sourceBadge) {
+        sourceBadge.innerText = `Origen: ${sourceLabels[currentActivity.source] || 'GPX/FIT'}`;
+      }
+
+      const cards = [];
+      cards.push(`
+        <div class="tp-range-pill">
+          <span>Recorrido</span>
+          <strong>${routeShapeLabel}</strong>
+        </div>
+      `);
+      if (fastestSplit && fastestSplit.averageSpeed > 0) {
+        cards.push(`
+          <div class="tp-range-pill">
+            <span>Km más rápido</span>
+            <strong>Km ${fastestSplit.split} · ${Number(fastestSplit.averageSpeed).toFixed(1)} km/h</strong>
+          </div>
+        `);
+      }
+      if (hardestSplit && (hardestSplit.elevationDifference || 0) > 0) {
+        cards.push(`
+          <div class="tp-range-pill">
+            <span>Km más duro</span>
+            <strong class="text-accent">Km ${hardestSplit.split} · +${Math.round(hardestSplit.elevationDifference)} m</strong>
+          </div>
+        `);
+      }
+      if (currentActivity.averageHeartrate && currentUser?.maxHeartrate) {
+        const hrPct = Math.round((currentActivity.averageHeartrate / currentUser.maxHeartrate) * 100);
+        cards.push(`
+          <div class="tp-range-pill">
+            <span>Intensidad FC</span>
+            <strong>${hrPct}% de tu FC máx</strong>
+          </div>
+        `);
+      } else if (maxNegGrade !== null) {
+        cards.push(`
+          <div class="tp-range-pill">
+            <span>Bajada máx.</span>
+            <strong>${maxNegGrade.toFixed(1)}%</strong>
+          </div>
+        `);
+      }
+
+      hlGrid.innerHTML = cards.join('');
+      hlSection.style.display = cards.length > 0 ? 'block' : 'none';
+    }
 
     const hrCard = document.getElementById('detail-hr-card');
     if (currentActivity.averageHeartrate) {
@@ -1027,6 +1202,16 @@ async function loadActivityIntoViewer(activityId) {
     );
 
     renderSplitsTable(currentActivity.splits || [], currentActivity.type, currentActivity.averageSpeed);
+    const splitsWrapper = document.getElementById('splits-table-wrapper');
+    const toggleSplitsBtn = document.getElementById('toggle-splits-btn');
+    if (splitsWrapper) splitsWrapper.style.display = 'none';
+    if (toggleSplitsBtn) {
+      const count = Array.isArray(currentActivity.splits) ? currentActivity.splits.length : 0;
+      toggleSplitsBtn.innerText = count > 0 ? `Ver parciales (${count} km)` : 'Ver parciales por km';
+    }
+    if (map) {
+      requestAnimationFrame(() => map.resize());
+    }
     closeSegmentCreatorPanel();
     loadSegmentsForCurrentActivity(currentActivity._id);
 
@@ -1087,6 +1272,23 @@ function renderSplitsTable(splits, sportType, avgSpeed) {
   const tbody = document.getElementById('splits-table-body');
   if (!tbody) return;
 
+  const toggleBtn = document.getElementById('toggle-splits-btn');
+  const wrapper = document.getElementById('splits-table-wrapper');
+  if (toggleBtn && !toggleBtn.dataset.bound) {
+    toggleBtn.dataset.bound = '1';
+    toggleBtn.addEventListener('click', () => {
+      if (!wrapper) return;
+      const isHidden = wrapper.style.display === 'none';
+      wrapper.style.display = isHidden ? 'block' : 'none';
+      const count = currentActivity?.splits?.length || 0;
+      toggleBtn.innerText = isHidden
+        ? 'Ocultar parciales'
+        : count > 0
+          ? `Ver parciales (${count} km)`
+          : 'Ver parciales por km';
+    });
+  }
+
   if (!splits || splits.length === 0) {
     tbody.innerHTML = '<tr><td colspan="5" class="empty-table-cell">Sin datos de parciales</td></tr>';
     return;
@@ -1096,9 +1298,13 @@ function renderSplitsTable(splits, sportType, avgSpeed) {
     .map((s) => {
       const paceOrSpeed = formatPaceOrSpeed(s.averageSpeed, sportType);
       const timeFormatted = formatDuration(s.movingTime);
-      const eleDiff = s.elevationDifference || 0;
+      const eleDiff = Math.round(s.elevationDifference || 0);
       const eleClass = eleDiff > 0 ? 'text-accent' : '';
-      const ratio = avgSpeed > 0 ? Math.min(100, Math.max(18, (s.averageSpeed / avgSpeed) * 55)) : 50;
+      const distM = Number(s.distance || 1000);
+      const gradePct = distM > 0 ? ((eleDiff / distM) * 100).toFixed(1) : '0.0';
+      const extraCol = s.averageHeartrate
+        ? `${Math.round(s.averageHeartrate)} bpm`
+        : `${eleDiff > 0 ? '+' : ''}${gradePct}%`;
 
       return `
         <tr>
@@ -1106,11 +1312,7 @@ function renderSplitsTable(splits, sportType, avgSpeed) {
           <td>${paceOrSpeed}</td>
           <td>${timeFormatted}</td>
           <td class="${eleClass}">${eleDiff > 0 ? '+' : ''}${eleDiff}m</td>
-          <td>
-            <div class="pace-bar-wrapper">
-              <div class="pace-bar-fill" style="width: ${ratio}%;"></div>
-            </div>
-          </td>
+          <td style="font-size: 11.5px; color: var(--text-muted);">${extraCol}</td>
         </tr>
       `;
     })
@@ -6629,61 +6831,61 @@ function setupReleaseNotesModal() {
   }
 }
 
-  async function runIntervalsSync({ daysBack = 30, fromDate = '', toDate = '', silent = false } = {}) {
-    const actBtn = document.getElementById('sync-intervals-btn');
-    const profBtn = document.getElementById('intervals-sync-now-btn');
-    const modalSubmitBtn = document.getElementById('submit-intervals-sync-btn');
-    const modalResults = document.getElementById('intervals-sync-results');
-    const msgEl = document.getElementById('intervals-feedback-msg');
+async function runIntervalsSync({ daysBack = 30, fromDate = '', toDate = '', silent = false } = {}) {
+  const actBtn = document.getElementById('sync-intervals-btn');
+  const profBtn = document.getElementById('intervals-sync-now-btn');
+  const modalSubmitBtn = document.getElementById('submit-intervals-sync-btn');
+  const modalResults = document.getElementById('intervals-sync-results');
+  const msgEl = document.getElementById('intervals-feedback-msg');
 
-    if (!currentUser?.hasIntervalsConfig) {
-      if (!silent) {
-        alert('Configura primero tu conexión de Intervals.icu en Mi Perfil.');
-        switchTab('profile');
-      }
+  if (!currentUser?.hasIntervalsConfig) {
+    if (!silent) {
+      alert('Configura primero tu conexión de Intervals.icu en Mi Perfil.');
+      switchTab('profile');
+    }
+    return;
+  }
+
+  if (actBtn && !silent) {
+    actBtn.disabled = true;
+    actBtn.innerText = 'Sincronizando Intervals…';
+  }
+  if (profBtn && !silent) {
+    profBtn.disabled = true;
+    profBtn.innerText = 'Sincronizando…';
+  }
+  if (modalSubmitBtn && !silent) {
+    modalSubmitBtn.disabled = true;
+    modalSubmitBtn.innerText = 'Sincronizando…';
+  }
+
+  try {
+    const res = await apiFetch('/api/activities/sync-intervals', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ daysBack, fromDate, toDate })
+    });
+    const data = await res.json();
+    if (!data.success || !data.summary) {
+      if (!silent) alert(data.error || 'No se pudo sincronizar con Intervals.icu');
       return;
     }
 
-    if (actBtn && !silent) {
-      actBtn.disabled = true;
-      actBtn.innerText = 'Sincronizando Intervals…';
+    if (currentUser) {
+      currentUser.intervalsLastSyncAt = data.lastSyncAt || new Date().toISOString();
+      updateUserUI();
     }
-    if (profBtn && !silent) {
-      profBtn.disabled = true;
-      profBtn.innerText = 'Sincronizando…';
+    const uid = currentUser?._id || currentUser?.id || 'user';
+    localStorage.setItem(`route3d_intervals_autosync_${uid}`, String(Date.now()));
+
+    const s = data.summary;
+    if (msgEl && !silent) {
+      msgEl.style.color = 'var(--green)';
+      msgEl.innerText = `✓ Intervals.icu: ${s.importedCount} nuevas importadas · ${s.skippedDuplicatesCount} duplicados evitados.`;
     }
-    if (modalSubmitBtn && !silent) {
-      modalSubmitBtn.disabled = true;
-      modalSubmitBtn.innerText = 'Sincronizando…';
-    }
-
-    try {
-      const res = await apiFetch('/api/activities/sync-intervals', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ daysBack, fromDate, toDate })
-      });
-      const data = await res.json();
-      if (!data.success || !data.summary) {
-        if (!silent) alert(data.error || 'No se pudo sincronizar con Intervals.icu');
-        return;
-      }
-
-      if (currentUser) {
-        currentUser.intervalsLastSyncAt = data.lastSyncAt || new Date().toISOString();
-        updateUserUI();
-      }
-      const uid = currentUser?._id || currentUser?.id || 'user';
-      localStorage.setItem(`route3d_intervals_autosync_${uid}`, String(Date.now()));
-
-      const s = data.summary;
-      if (msgEl && !silent) {
-        msgEl.style.color = 'var(--green)';
-        msgEl.innerText = `✓ Intervals.icu: ${s.importedCount} nuevas importadas · ${s.skippedDuplicatesCount} duplicados evitados.`;
-      }
-      if (modalResults && !silent) {
-        modalResults.style.display = 'flex';
-        modalResults.innerHTML = `
+    if (modalResults && !silent) {
+      modalResults.style.display = 'flex';
+      modalResults.innerHTML = `
               <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; text-align: center; width: 100%;">
                 <div class="tp-range-pill">
                   <span>Importadas nuevas</span>
@@ -6699,643 +6901,644 @@ function setupReleaseNotesModal() {
                 </div>
               </div>
             `;
-      }
+    }
 
-      if (s.importedCount > 0) {
-        await Promise.all([loadGear(), loadActivities(), loadStatsSummary()]);
-      } else if (!silent && !modalResults) {
-        alert(
-          `Sincronización Intervals.icu completada:\n• Nuevas rutas importadas: ${s.importedCount}\n• Duplicados evitados: ${s.skippedDuplicatesCount}\n• Omitidas (no ciclismo): ${s.skippedNonCyclingCount}`
-        );
-      }
-    } catch (err) {
-      if (!silent) alert('Error sincronizando Intervals.icu: ' + err.message);
-    } finally {
-      if (actBtn) {
-        actBtn.disabled = false;
-        actBtn.innerText = 'Sincronizar Intervals.icu';
-      }
-      if (profBtn) {
-        profBtn.disabled = false;
-        profBtn.innerText = 'Sincronizar últimos 90 días';
-      }
-      if (modalSubmitBtn) {
-        modalSubmitBtn.disabled = false;
-        modalSubmitBtn.innerText = 'Sincronizar ahora';
-      }
+    if (s.importedCount > 0) {
+      await Promise.all([loadGear(), loadActivities(), loadStatsSummary()]);
+    } else if (!silent && !modalResults) {
+      alert(
+        `Sincronización Intervals.icu completada:\n• Nuevas rutas importadas: ${s.importedCount}\n• Duplicados evitados: ${s.skippedDuplicatesCount}\n• Omitidas (no ciclismo): ${s.skippedNonCyclingCount}`
+      );
+    }
+  } catch (err) {
+    if (!silent) alert('Error sincronizando Intervals.icu: ' + err.message);
+  } finally {
+    if (actBtn) {
+      actBtn.disabled = false;
+      actBtn.innerText = 'Sincronizar Intervals.icu';
+    }
+    if (profBtn) {
+      profBtn.disabled = false;
+      profBtn.innerText = 'Sincronizar últimos 90 días';
+    }
+    if (modalSubmitBtn) {
+      modalSubmitBtn.disabled = false;
+      modalSubmitBtn.innerText = 'Sincronizar ahora';
     }
   }
+}
 
-  // ================= CONFIGURACIÓN DE AUTH Y MI PERFIL =================
-  function loadAllUserData() {
-    activeGearFilter = 'all';
-    loadGear();
-    loadActivities();
-    loadStatsSummary();
-    checkAndShowReleaseNotesOnce();
+// ================= CONFIGURACIÓN DE AUTH Y MI PERFIL =================
+function loadAllUserData() {
+  activeGearFilter = 'all';
+  loadGear();
+  loadActivities();
+  loadStatsSummary();
+  checkAndShowReleaseNotesOnce();
 
-    // Auto-sincronización silenciosa con Intervals.icu cada 10 minutos si el usuario la tiene activada
-    if (currentUser?.hasIntervalsConfig && currentUser?.intervalsAutoSync) {
-      const uid = currentUser._id || currentUser.id || 'user';
-      const lastAuto = Number(localStorage.getItem(`route3d_intervals_autosync_${uid}`) || '0');
-      if (Date.now() - lastAuto > 10 * 60 * 1000) {
-        runIntervalsSync({ daysBack: 14, silent: true });
-      }
+  // Auto-sincronización silenciosa con Intervals.icu cada 10 minutos si el usuario la tiene activada
+  if (currentUser?.hasIntervalsConfig && currentUser?.intervalsAutoSync) {
+    const uid = currentUser._id || currentUser.id || 'user';
+    const lastAuto = Number(localStorage.getItem(`route3d_intervals_autosync_${uid}`) || '0');
+    if (Date.now() - lastAuto > 10 * 60 * 1000) {
+      runIntervalsSync({ daysBack: 14, silent: true });
     }
   }
+}
 
-  async function initAuthAndProfile() {
-    const loginForm = document.getElementById('login-form');
-    const authError = document.getElementById('auth-error');
+async function initAuthAndProfile() {
+  const loginForm = document.getElementById('login-form');
+  const authError = document.getElementById('auth-error');
 
-    const showError = (msg) => {
-      if (!authError) return;
-      if (msg) {
-        authError.innerText = msg;
-        authError.style.display = 'block';
-      } else {
-        authError.style.display = 'none';
+  const showError = (msg) => {
+    if (!authError) return;
+    if (msg) {
+      authError.innerText = msg;
+      authError.style.display = 'block';
+    } else {
+      authError.style.display = 'none';
+    }
+  };
+
+  if (loginForm) {
+    loginForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      showError('');
+      const email = document.getElementById('login-email').value.trim();
+      const password = document.getElementById('login-password').value;
+      const submitBtn = document.getElementById('login-submit-btn');
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.innerText = 'Verificando…';
       }
-    };
-
-    if (loginForm) {
-      loginForm.addEventListener('submit', async (e) => {
-        e.preventDefault();
-        showError('');
-        const email = document.getElementById('login-email').value.trim();
-        const password = document.getElementById('login-password').value;
-        const submitBtn = document.getElementById('login-submit-btn');
-        if (submitBtn) {
-          submitBtn.disabled = true;
-          submitBtn.innerText = 'Verificando…';
-        }
-        try {
-          const res = await fetch(apiUrl('/api/auth/login'), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email, password })
-          });
-          const data = await res.json();
-          if (data.success && data.token) {
-            setAuthSession(data.token, data.user);
-            showAuthScreen(false);
-            switchTab('activities');
-            loadAllUserData();
-          } else {
-            showError(data.error || 'Credenciales incorrectas');
-          }
-        } catch (err) {
-          showError('Error de conexión con el servidor');
-        } finally {
-          if (submitBtn) {
-            submitBtn.disabled = false;
-            submitBtn.innerText = 'Iniciar sesión';
-          }
-        }
-      });
-    }
-
-    // Botón usuario en el header -> va a Mi Perfil
-    const headerUserBtn = document.getElementById('header-user-btn');
-    if (headerUserBtn) {
-      headerUserBtn.addEventListener('click', () => switchTab('profile'));
-    }
-
-    // Editar perfil propio en Mi Perfil
-    const toggleEditProfileBtn = document.getElementById('toggle-edit-profile-btn');
-    const cancelProfileEditBtn = document.getElementById('cancel-profile-edit-btn');
-    const profileEditForm = document.getElementById('profile-edit-form');
-    const profileSaveMsg = document.getElementById('profile-save-msg');
-
-    if (toggleEditProfileBtn && profileEditForm) {
-      toggleEditProfileBtn.addEventListener('click', () => {
-        const isHidden = profileEditForm.style.display === 'none';
-        profileEditForm.style.display = isHidden ? 'flex' : 'none';
-        if (profileSaveMsg) profileSaveMsg.innerText = '';
-      });
-    }
-
-    if (cancelProfileEditBtn && profileEditForm) {
-      cancelProfileEditBtn.addEventListener('click', () => {
-        profileEditForm.style.display = 'none';
-      });
-    }
-
-    if (profileEditForm) {
-      profileEditForm.addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const payload = {
-          name: document.getElementById('prof-name').value,
-          email: document.getElementById('prof-email').value,
-          location: document.getElementById('prof-location').value,
-          primarySport: document.getElementById('prof-sport').value,
-          weightKg: document.getElementById('prof-weight').value,
-          ftpWatts: document.getElementById('prof-ftp').value,
-          maxHeartrate: document.getElementById('prof-maxhr').value,
-          bio: document.getElementById('prof-bio').value,
-          newPassword: document.getElementById('prof-password').value
-        };
-
-        try {
-          const res = await apiFetch('/api/auth/me', {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-          });
-          const data = await res.json();
-          if (data.success && data.user) {
-            currentUser = data.user;
-            updateUserUI();
-            if (profileSaveMsg) profileSaveMsg.innerText = '✓ Perfil actualizado';
-            setTimeout(() => {
-              if (profileSaveMsg) profileSaveMsg.innerText = '';
-              profileEditForm.style.display = 'none';
-            }, 1000);
-          } else {
-            alert(data.error || 'Error actualizando perfil');
-          }
-        } catch (err) {
-          alert('Error guardando perfil: ' + err.message);
-        }
-      });
-    }
-
-    // Integración Intervals.icu (Modal con rango de fechas / Guardar / Verificar / Sincronizar / Desvincular)
-    const syncIntervalsBtn = document.getElementById('sync-intervals-btn');
-    const intervalsSyncModal = document.getElementById('intervals-sync-modal');
-    const closeIntervalsSyncModal = document.getElementById('close-intervals-sync-modal');
-    const cancelIntervalsSyncBtn = document.getElementById('cancel-intervals-sync-btn');
-    const intervalsSyncForm = document.getElementById('intervals-sync-form');
-
-    const closeIntModal = () => {
-      if (intervalsSyncModal) intervalsSyncModal.style.display = 'none';
-    };
-    if (closeIntervalsSyncModal) closeIntervalsSyncModal.addEventListener('click', closeIntModal);
-    if (cancelIntervalsSyncBtn) cancelIntervalsSyncBtn.addEventListener('click', closeIntModal);
-    if (intervalsSyncModal) {
-      intervalsSyncModal.addEventListener('click', (e) => {
-        if (e.target === intervalsSyncModal) closeIntModal();
-      });
-    }
-
-    if (syncIntervalsBtn) {
-      syncIntervalsBtn.addEventListener('click', () => {
-        if (!currentUser?.hasIntervalsConfig) {
-          alert('Conecta primero tu cuenta de Intervals.icu en Mi Perfil.');
-          switchTab('profile');
-          return;
-        }
-        const fromInput = document.getElementById('intervals-sync-from-date');
-        const toInput = document.getElementById('intervals-sync-to-date');
-        const resultsBox = document.getElementById('intervals-sync-results');
-        if (resultsBox) resultsBox.style.display = 'none';
-        if (fromInput && !fromInput.value) {
-          fromInput.value = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
-        }
-        if (toInput && !toInput.value) {
-          toInput.value = new Date().toISOString().slice(0, 10);
-        }
-        if (intervalsSyncModal) intervalsSyncModal.style.display = 'flex';
-      });
-    }
-
-    if (intervalsSyncForm) {
-      intervalsSyncForm.addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const fromDate = document.getElementById('intervals-sync-from-date')?.value || '';
-        const toDate = document.getElementById('intervals-sync-to-date')?.value || '';
-        await runIntervalsSync({ daysBack: 30, fromDate, toDate, silent: false });
-      });
-    }
-
-    const intervalsForm = document.getElementById('intervals-config-form');
-    const intervalsSaveBtn = document.getElementById('intervals-save-btn');
-    const intervalsSyncNowBtn = document.getElementById('intervals-sync-now-btn');
-    const intervalsDisconnectBtn = document.getElementById('intervals-disconnect-btn');
-    const intervalsOAuthBtn = document.getElementById('intervals-oauth-connect-btn');
-    const intervalsFeedback = document.getElementById('intervals-feedback-msg');
-
-    if (intervalsOAuthBtn) {
-      intervalsOAuthBtn.addEventListener('click', async () => {
-        intervalsOAuthBtn.disabled = true;
-        const prevText = intervalsOAuthBtn.innerText;
-        intervalsOAuthBtn.innerText = 'Redirigiendo…';
-        if (intervalsFeedback) intervalsFeedback.innerText = '';
-        try {
-          const res = await apiFetch(
-            `/api/auth/intervals/oauth/url?returnOrigin=${encodeURIComponent(window.location.origin)}`
-          );
-          const data = await res.json();
-          if (data.success && data.url) {
-            window.location.href = data.url;
-            return;
-          }
-          if (intervalsFeedback) {
-            intervalsFeedback.style.color = '#ef4444';
-            intervalsFeedback.innerText = data.error || 'No se pudo iniciar la conexión con Intervals.icu.';
-          }
-        } catch (err) {
-          if (intervalsFeedback) {
-            intervalsFeedback.style.color = '#ef4444';
-            intervalsFeedback.innerText = `Error: ${err.message}`;
-          }
-        } finally {
-          intervalsOAuthBtn.disabled = false;
-          intervalsOAuthBtn.innerText = prevText;
-        }
-      });
-    }
-
-    if (intervalsForm) {
-      intervalsForm.addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const apiKey = document.getElementById('intervals-api-key')?.value?.trim();
-        const athleteId = document.getElementById('intervals-athlete-id')?.value?.trim() || '0';
-        const autoSync = document.getElementById('intervals-auto-sync')?.checked ?? true;
-
-        if (!apiKey) {
-          alert('Introduce tu API Key de Intervals.icu.');
-          return;
-        }
-
-        if (intervalsSaveBtn) {
-          intervalsSaveBtn.disabled = true;
-          intervalsSaveBtn.innerText = 'Verificando…';
-        }
-        if (intervalsFeedback) intervalsFeedback.innerText = '';
-
-        try {
-          const res = await apiFetch('/api/auth/intervals', {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ apiKey, athleteId, autoSync })
-          });
-          const data = await res.json();
-          if (data.success && data.user) {
-            currentUser = data.user;
-            document.getElementById('intervals-api-key').value = '';
-            updateUserUI();
-            if (intervalsFeedback) {
-              intervalsFeedback.style.color = 'var(--green)';
-              intervalsFeedback.innerText = `✓ Conectado con ${data.athleteName || 'Intervals.icu'}. Sincronizando últimos 30 días…`;
-            }
-            await runIntervalsSync({ daysBack: 30, silent: false });
-          } else {
-            if (intervalsFeedback) {
-              intervalsFeedback.style.color = 'var(--red)';
-              intervalsFeedback.innerText = data.error || 'No se pudo verificar la API Key';
-            }
-          }
-        } catch (err) {
-          if (intervalsFeedback) {
-            intervalsFeedback.style.color = 'var(--red)';
-            intervalsFeedback.innerText = 'Error de conexión: ' + err.message;
-          }
-        } finally {
-          if (intervalsSaveBtn) {
-            intervalsSaveBtn.disabled = false;
-            intervalsSaveBtn.innerText = 'Guardar y verificar';
-          }
-        }
-      });
-    }
-
-    if (intervalsSyncNowBtn) {
-      intervalsSyncNowBtn.addEventListener('click', () => runIntervalsSync({ daysBack: 90, silent: false }));
-    }
-
-    if (intervalsDisconnectBtn) {
-      intervalsDisconnectBtn.addEventListener('click', async () => {
-        if (!confirm('¿Desvincular tu cuenta de Intervals.icu?')) return;
-        try {
-          const res = await apiFetch('/api/auth/intervals', { method: 'DELETE' });
-          const data = await res.json();
-          if (data.success && data.user) {
-            currentUser = data.user;
-            updateUserUI();
-            if (intervalsFeedback) {
-              intervalsFeedback.style.color = 'var(--text-muted)';
-              intervalsFeedback.innerText = 'Intervals.icu desvinculado.';
-            }
-          }
-        } catch (err) {
-          alert('Error desvinculando Intervals.icu: ' + err.message);
-        }
-      });
-    }
-
-    // Integración Garmin Edge 1040 (Generar / Copiar / Revocar clave privada)
-    const garminGenBtn = document.getElementById('garmin-generate-key-btn');
-    const garminRevokeBtn = document.getElementById('garmin-revoke-key-btn');
-    const garminNewBox = document.getElementById('garmin-new-key-box');
-    const garminNewVal = document.getElementById('garmin-new-key-value');
-    const garminCopyBtn = document.getElementById('garmin-copy-key-btn');
-
-    if (garminGenBtn) {
-      garminGenBtn.addEventListener('click', async () => {
-        garminGenBtn.disabled = true;
-        garminGenBtn.innerText = 'Generando…';
-        try {
-          const res = await apiFetch('/api/auth/garmin-key', { method: 'POST' });
-          const data = await res.json();
-          if (data.success && data.apiKey) {
-            currentUser = data.user;
-            updateUserUI();
-            if (garminNewVal) garminNewVal.innerText = data.apiKey;
-            if (garminNewBox) garminNewBox.style.display = 'flex';
-          } else {
-            alert(data.error || 'No se pudo generar la clave Garmin');
-          }
-        } catch (err) {
-          alert('Error generando clave Garmin: ' + err.message);
-        } finally {
-          garminGenBtn.disabled = false;
-          garminGenBtn.innerText = 'Generar clave Garmin';
-        }
-      });
-    }
-
-    if (garminCopyBtn && garminNewVal) {
-      garminCopyBtn.addEventListener('click', async () => {
-        try {
-          await navigator.clipboard.writeText(garminNewVal.innerText.trim());
-          garminCopyBtn.innerText = '✓ Copiada';
-          setTimeout(() => {
-            garminCopyBtn.innerText = 'Copiar clave';
-          }, 1500);
-        } catch {
-          alert('Copia manualmente la clave mostrada.');
-        }
-      });
-    }
-
-    if (garminRevokeBtn) {
-      garminRevokeBtn.addEventListener('click', async () => {
-        if (!confirm('¿Revocar la clave actual del Garmin Edge 1040? Dejará de sincronizar hasta que generes una nueva.')) {
-          return;
-        }
-        try {
-          const res = await apiFetch('/api/auth/garmin-key', { method: 'DELETE' });
-          const data = await res.json();
-          if (data.success && data.user) {
-            currentUser = data.user;
-            updateUserUI();
-            if (garminNewBox) garminNewBox.style.display = 'none';
-            if (garminNewVal) garminNewVal.innerText = '';
-          }
-        } catch (err) {
-          alert('Error revocando clave Garmin: ' + err.message);
-        }
-      });
-    }
-
-    // Cerrar sesión: limpiar token, estado privado en memoria y volver al login
-    const logoutBtn = document.getElementById('logout-btn');
-    if (logoutBtn) {
-      logoutBtn.addEventListener('click', () => {
-        setAuthSession(null, null);
-        clearPrivateClientState();
-        showAuthScreen(true);
-      });
-    }
-
-    // Verificación estricta de sesión existente (SIN auto-login)
-    const existingToken = getAuthToken();
-    if (existingToken) {
       try {
-        const res = await apiFetch('/api/auth/me');
+        const res = await fetch(apiUrl('/api/auth/login'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password })
+        });
+        const data = await res.json();
+        if (data.success && data.token) {
+          setAuthSession(data.token, data.user);
+          showAuthScreen(false);
+          switchTab('activities');
+          loadAllUserData();
+        } else {
+          showError(data.error || 'Credenciales incorrectas');
+        }
+      } catch (err) {
+        showError('Error de conexión con el servidor');
+      } finally {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.innerText = 'Iniciar sesión';
+        }
+      }
+    });
+  }
+
+  // Botón usuario en el header -> va a Mi Perfil
+  const headerUserBtn = document.getElementById('header-user-btn');
+  if (headerUserBtn) {
+    headerUserBtn.addEventListener('click', () => switchTab('profile'));
+  }
+
+  // Editar perfil propio en Mi Perfil
+  const toggleEditProfileBtn = document.getElementById('toggle-edit-profile-btn');
+  const cancelProfileEditBtn = document.getElementById('cancel-profile-edit-btn');
+  const profileEditForm = document.getElementById('profile-edit-form');
+  const profileSaveMsg = document.getElementById('profile-save-msg');
+
+  if (toggleEditProfileBtn && profileEditForm) {
+    toggleEditProfileBtn.addEventListener('click', () => {
+      const isHidden = profileEditForm.style.display === 'none';
+      profileEditForm.style.display = isHidden ? 'flex' : 'none';
+      if (profileSaveMsg) profileSaveMsg.innerText = '';
+    });
+  }
+
+  if (cancelProfileEditBtn && profileEditForm) {
+    cancelProfileEditBtn.addEventListener('click', () => {
+      profileEditForm.style.display = 'none';
+    });
+  }
+
+  if (profileEditForm) {
+    profileEditForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const payload = {
+        name: document.getElementById('prof-name').value,
+        email: document.getElementById('prof-email').value,
+        location: document.getElementById('prof-location').value,
+        primarySport: document.getElementById('prof-sport').value,
+        weightKg: document.getElementById('prof-weight').value,
+        ftpWatts: document.getElementById('prof-ftp').value,
+        maxHeartrate: document.getElementById('prof-maxhr').value,
+        bio: document.getElementById('prof-bio').value,
+        newPassword: document.getElementById('prof-password').value
+      };
+
+      try {
+        const res = await apiFetch('/api/auth/me', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
         const data = await res.json();
         if (data.success && data.user) {
           currentUser = data.user;
           updateUserUI();
-          showAuthScreen(false);
-          const oauthStatus = new URLSearchParams(window.location.search).get('intervals_oauth');
-          if (oauthStatus) {
-            const cleanUrl = `${window.location.pathname}${window.location.hash || ''}`;
-            window.history.replaceState({}, '', cleanUrl);
-            switchTab('profile');
-            const fb = document.getElementById('intervals-feedback-msg');
-            if (oauthStatus === 'connected') {
-              if (fb) {
-                fb.style.color = '#10b981';
-                fb.innerText = '✓ Cuenta de Intervals.icu conectada. Sincronizando rutas…';
-              }
-              loadAllUserData().then(() => runIntervalsSync({ daysBack: 30, silent: false }));
-            } else {
-              if (fb) {
-                fb.style.color = '#ef4444';
-                fb.innerText =
-                  oauthStatus === 'cancelled'
-                    ? 'Autorización cancelada en Intervals.icu.'
-                    : 'No se pudo completar la conexión OAuth2 con Intervals.icu.';
-              }
-              loadAllUserData();
-            }
-            return;
-          }
-          switchTab('activities');
-          loadAllUserData();
+          if (profileSaveMsg) profileSaveMsg.innerText = '✓ Perfil actualizado';
+          setTimeout(() => {
+            if (profileSaveMsg) profileSaveMsg.innerText = '';
+            profileEditForm.style.display = 'none';
+          }, 1000);
+        } else {
+          alert(data.error || 'Error actualizando perfil');
+        }
+      } catch (err) {
+        alert('Error guardando perfil: ' + err.message);
+      }
+    });
+  }
+
+  // Integración Intervals.icu (Modal con rango de fechas / Guardar / Verificar / Sincronizar / Desvincular)
+  const syncIntervalsBtn = document.getElementById('sync-intervals-btn');
+  const intervalsSyncModal = document.getElementById('intervals-sync-modal');
+  const closeIntervalsSyncModal = document.getElementById('close-intervals-sync-modal');
+  const cancelIntervalsSyncBtn = document.getElementById('cancel-intervals-sync-btn');
+  const intervalsSyncForm = document.getElementById('intervals-sync-form');
+
+  const closeIntModal = () => {
+    if (intervalsSyncModal) intervalsSyncModal.style.display = 'none';
+  };
+  if (closeIntervalsSyncModal) closeIntervalsSyncModal.addEventListener('click', closeIntModal);
+  if (cancelIntervalsSyncBtn) cancelIntervalsSyncBtn.addEventListener('click', closeIntModal);
+  if (intervalsSyncModal) {
+    intervalsSyncModal.addEventListener('click', (e) => {
+      if (e.target === intervalsSyncModal) closeIntModal();
+    });
+  }
+
+  if (syncIntervalsBtn) {
+    syncIntervalsBtn.addEventListener('click', () => {
+      if (!currentUser?.hasIntervalsConfig) {
+        alert('Conecta primero tu cuenta de Intervals.icu en Mi Perfil.');
+        switchTab('profile');
+        return;
+      }
+      const fromInput = document.getElementById('intervals-sync-from-date');
+      const toInput = document.getElementById('intervals-sync-to-date');
+      const resultsBox = document.getElementById('intervals-sync-results');
+      if (resultsBox) resultsBox.style.display = 'none';
+      if (fromInput && !fromInput.value) {
+        fromInput.value = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+      }
+      if (toInput && !toInput.value) {
+        toInput.value = new Date().toISOString().slice(0, 10);
+      }
+      if (intervalsSyncModal) intervalsSyncModal.style.display = 'flex';
+    });
+  }
+
+  if (intervalsSyncForm) {
+    intervalsSyncForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fromDate = document.getElementById('intervals-sync-from-date')?.value || '';
+      const toDate = document.getElementById('intervals-sync-to-date')?.value || '';
+      await runIntervalsSync({ daysBack: 30, fromDate, toDate, silent: false });
+    });
+  }
+
+  const intervalsForm = document.getElementById('intervals-config-form');
+  const intervalsSaveBtn = document.getElementById('intervals-save-btn');
+  const intervalsSyncNowBtn = document.getElementById('intervals-sync-now-btn');
+  const intervalsDisconnectBtn = document.getElementById('intervals-disconnect-btn');
+  const intervalsOAuthBtn = document.getElementById('intervals-oauth-connect-btn');
+  const intervalsFeedback = document.getElementById('intervals-feedback-msg');
+
+  if (intervalsOAuthBtn) {
+    intervalsOAuthBtn.addEventListener('click', async () => {
+      intervalsOAuthBtn.disabled = true;
+      const prevText = intervalsOAuthBtn.innerText;
+      intervalsOAuthBtn.innerText = 'Redirigiendo…';
+      if (intervalsFeedback) intervalsFeedback.innerText = '';
+      try {
+        const res = await apiFetch(
+          `/api/auth/intervals/oauth/url?returnOrigin=${encodeURIComponent(window.location.origin)}`
+        );
+        const data = await res.json();
+        if (data.success && data.url) {
+          window.location.href = data.url;
           return;
         }
-      } catch {
-        // Token inválido o expirado
+        if (intervalsFeedback) {
+          intervalsFeedback.style.color = '#ef4444';
+          intervalsFeedback.innerText = data.error || 'No se pudo iniciar la conexión con Intervals.icu.';
+        }
+      } catch (err) {
+        if (intervalsFeedback) {
+          intervalsFeedback.style.color = '#ef4444';
+          intervalsFeedback.innerText = `Error: ${err.message}`;
+        }
+      } finally {
+        intervalsOAuthBtn.disabled = false;
+        intervalsOAuthBtn.innerText = prevText;
       }
-      setAuthSession(null, null);
-    }
-
-    clearPrivateClientState();
-    showAuthScreen(true);
+    });
   }
-  document.addEventListener('DOMContentLoaded', () => {
-    applyTheme(localStorage.getItem('route3d_theme') || 'light');
 
-    const themeBtn = document.getElementById('theme-toggle-btn');
-    if (themeBtn) {
-      themeBtn.addEventListener('click', () => {
-        const current = document.documentElement.getAttribute('data-theme');
-        applyTheme(current === 'dark' ? 'light' : 'dark');
-      });
-    }
+  if (intervalsForm) {
+    intervalsForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const apiKey = document.getElementById('intervals-api-key')?.value?.trim();
+      const athleteId = document.getElementById('intervals-athlete-id')?.value?.trim() || '0';
+      const autoSync = document.getElementById('intervals-auto-sync')?.checked ?? true;
 
-    initMap();
-
-    const logoBtn = document.getElementById('logo-home-btn');
-    if (logoBtn) {
-      logoBtn.addEventListener('click', () => switchTab('activities'));
-    }
-
-    document.querySelectorAll('.nav-tab').forEach((tab) => {
-      tab.addEventListener('click', () => switchTab(tab.dataset.tab));
-    });
-
-    const sportChips = document.querySelectorAll('#sport-filters .filter-chip');
-    sportChips.forEach((chip) => {
-      chip.addEventListener('click', () => {
-        sportChips.forEach((c) => c.classList.remove('active'));
-        chip.classList.add('active');
-        activeSportFilter = chip.dataset.type;
-        loadActivities();
-      });
-    });
-
-    const gearCatChips = document.querySelectorAll('#gear-category-filters .filter-chip');
-    gearCatChips.forEach((chip) => {
-      chip.addEventListener('click', () => {
-        gearCatChips.forEach((c) => c.classList.remove('active'));
-        chip.classList.add('active');
-        activeGearCategoryFilter = chip.dataset.category;
-        renderGearCards();
-      });
-    });
-
-    const gearFilterSelect = document.getElementById('activity-gear-filter');
-    if (gearFilterSelect) {
-      gearFilterSelect.addEventListener('change', (e) => {
-        activeGearFilter = e.target.value;
-        loadActivities();
-      });
-    }
-
-    const dateFromInput = document.getElementById('activity-date-from');
-    const dateToInput = document.getElementById('activity-date-to');
-    const clearDateRangeBtn = document.getElementById('clear-date-range-btn');
-
-    const syncDateFilter = () => {
-      activeDateFrom = dateFromInput?.value || '';
-      activeDateTo = dateToInput?.value || '';
-      if (clearDateRangeBtn) {
-        clearDateRangeBtn.style.display = activeDateFrom || activeDateTo ? 'inline-flex' : 'none';
+      if (!apiKey) {
+        alert('Introduce tu API Key de Intervals.icu.');
+        return;
       }
-      loadActivities();
-    };
 
-    if (dateFromInput) dateFromInput.addEventListener('change', syncDateFilter);
-    if (dateToInput) dateToInput.addEventListener('change', syncDateFilter);
-    if (clearDateRangeBtn) {
-      clearDateRangeBtn.addEventListener('click', () => {
-        if (dateFromInput) dateFromInput.value = '';
-        if (dateToInput) dateToInput.value = '';
-        syncDateFilter();
-      });
-    }
+      if (intervalsSaveBtn) {
+        intervalsSaveBtn.disabled = true;
+        intervalsSaveBtn.innerText = 'Verificando…';
+      }
+      if (intervalsFeedback) intervalsFeedback.innerText = '';
 
-    const actGearSelect = document.getElementById('act-gear-select');
-    const actGearInput = document.getElementById('act-gear');
-    if (actGearSelect && actGearInput) {
-      actGearSelect.addEventListener('change', () => {
-        actGearInput.style.display = actGearSelect.value === '__custom__' ? 'block' : 'none';
-        if (actGearSelect.value === '__custom__') actGearInput.focus();
-      });
-    }
-
-    const actTypeSelect = document.getElementById('act-type');
-    if (actTypeSelect) {
-      actTypeSelect.addEventListener('change', () => {
-        selectRecommendedGearForSport(actTypeSelect.value, actGearSelect, actGearInput);
-      });
-    }
-
-    const editGearSelect = document.getElementById('edit-gear-select');
-    const editGearInput = document.getElementById('edit-gear');
-    if (editGearSelect && editGearInput) {
-      editGearSelect.addEventListener('change', () => {
-        editGearInput.style.display = editGearSelect.value === '__custom__' ? 'block' : 'none';
-        if (editGearSelect.value === '__custom__') editGearInput.focus();
-      });
-    }
-
-    const searchInput = document.getElementById('activity-search');
-    if (searchInput) {
-      let debounceTimer;
-      searchInput.addEventListener('input', (e) => {
-        clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
-          searchQuery = e.target.value.trim();
-          loadActivities();
-        }, 250);
-      });
-    }
-
-    const sortSelect = document.getElementById('activity-sort');
-    if (sortSelect) {
-      sortSelect.addEventListener('change', (e) => {
-        currentSort = e.target.value;
-        loadActivities();
-      });
-    }
-
-    const playBtn = document.getElementById('play-btn');
-    if (playBtn) playBtn.addEventListener('click', togglePlayback);
-
-    const toggle3DBtn = document.getElementById('toggle-3d-btn');
-    if (toggle3DBtn) {
-      toggle3DBtn.addEventListener('click', () => set3DMode(!is3DMode));
-    }
-
-    const mapBackBtn = document.getElementById('map-back-btn');
-    if (mapBackBtn) {
-      mapBackBtn.addEventListener('click', () => switchTab('activities'));
-    }
-
-    const resetCamBtn = document.getElementById('reset-cam-btn');
-    if (resetCamBtn) {
-      resetCamBtn.addEventListener('click', () => {
-        fitViewerMapToCurrentRoute({ duration: 800 });
-      });
-    }
-
-    const timeline = document.getElementById('timeline');
-    if (timeline) {
-      timeline.addEventListener('input', (e) => {
-        if (routeDistanceKm <= 0) return;
-        currentDistanceKm = (parseFloat(e.target.value) / 100) * routeDistanceKm;
-        isPlaying = false;
-        setPlayButtonState(false);
-        if (animationFrame) cancelAnimationFrame(animationFrame);
-        updateCameraAndHUD();
-      });
-    }
-
-    const speedSelector = document.getElementById('speed-selector');
-    if (speedSelector) {
-      speedSelector.addEventListener('change', (e) => {
-        speedMultiplier = parseFloat(e.target.value);
-      });
-    }
-
-    // Cerrar modales con Escape
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        const uploadModal = document.getElementById('upload-modal');
-        const editModal = document.getElementById('edit-modal');
-        const gearModal = document.getElementById('gear-modal');
-        const maintModal = document.getElementById('maintenance-modal');
-        const releaseModal = document.getElementById('release-notes-modal');
-        const importModal = document.getElementById('import-history-modal');
-        const garminSyncModal = document.getElementById('garmin-sync-modal');
-        if (uploadModal) uploadModal.style.display = 'none';
-        if (editModal) editModal.style.display = 'none';
-        if (gearModal) gearModal.style.display = 'none';
-        if (maintModal) maintModal.style.display = 'none';
-        if (importModal) importModal.style.display = 'none';
-        if (garminSyncModal) garminSyncModal.style.display = 'none';
-        if (releaseModal && releaseModal.style.display !== 'none') closeReleaseNotesModal();
+      try {
+        const res = await apiFetch('/api/auth/intervals', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ apiKey, athleteId, autoSync })
+        });
+        const data = await res.json();
+        if (data.success && data.user) {
+          currentUser = data.user;
+          document.getElementById('intervals-api-key').value = '';
+          updateUserUI();
+          if (intervalsFeedback) {
+            intervalsFeedback.style.color = 'var(--green)';
+            intervalsFeedback.innerText = `✓ Conectado con ${data.athleteName || 'Intervals.icu'}. Sincronizando últimos 30 días…`;
+          }
+          await runIntervalsSync({ daysBack: 30, silent: false });
+        } else {
+          if (intervalsFeedback) {
+            intervalsFeedback.style.color = 'var(--red)';
+            intervalsFeedback.innerText = data.error || 'No se pudo verificar la API Key';
+          }
+        }
+      } catch (err) {
+        if (intervalsFeedback) {
+          intervalsFeedback.style.color = 'var(--red)';
+          intervalsFeedback.innerText = 'Error de conexión: ' + err.message;
+        }
+      } finally {
+        if (intervalsSaveBtn) {
+          intervalsSaveBtn.disabled = false;
+          intervalsSaveBtn.innerText = 'Guardar y verificar';
+        }
       }
     });
+  }
 
-    setupElevationCanvasHover();
-    setupUploadModal();
-    setupImportHistoryModal();
-    setupGarminFolderSyncModal();
-    setupEditModal();
-    setupGearModal();
-    setupMaintenanceModal();
-    setupSegmentCreator();
-    setupSegmentsZone();
-    setupRoutePlanner();
-    setupCyclingLab();
-    setupReleaseNotesModal();
+  if (intervalsSyncNowBtn) {
+    intervalsSyncNowBtn.addEventListener('click', () => runIntervalsSync({ daysBack: 90, silent: false }));
+  }
 
-    checkBackendHealth();
-    initAuthAndProfile();
+  if (intervalsDisconnectBtn) {
+    intervalsDisconnectBtn.addEventListener('click', async () => {
+      if (!confirm('¿Desvincular tu cuenta de Intervals.icu?')) return;
+      try {
+        const res = await apiFetch('/api/auth/intervals', { method: 'DELETE' });
+        const data = await res.json();
+        if (data.success && data.user) {
+          currentUser = data.user;
+          updateUserUI();
+          if (intervalsFeedback) {
+            intervalsFeedback.style.color = 'var(--text-muted)';
+            intervalsFeedback.innerText = 'Intervals.icu desvinculado.';
+          }
+        }
+      } catch (err) {
+        alert('Error desvinculando Intervals.icu: ' + err.message);
+      }
+    });
+  }
+
+  // Integración Garmin Edge 1040 (Generar / Copiar / Revocar clave privada)
+  const garminGenBtn = document.getElementById('garmin-generate-key-btn');
+  const garminRevokeBtn = document.getElementById('garmin-revoke-key-btn');
+  const garminNewBox = document.getElementById('garmin-new-key-box');
+  const garminNewVal = document.getElementById('garmin-new-key-value');
+  const garminCopyBtn = document.getElementById('garmin-copy-key-btn');
+
+  if (garminGenBtn) {
+    garminGenBtn.addEventListener('click', async () => {
+      garminGenBtn.disabled = true;
+      garminGenBtn.innerText = 'Generando…';
+      try {
+        const res = await apiFetch('/api/auth/garmin-key', { method: 'POST' });
+        const data = await res.json();
+        if (data.success && data.apiKey) {
+          currentUser = data.user;
+          updateUserUI();
+          if (garminNewVal) garminNewVal.innerText = data.apiKey;
+          if (garminNewBox) garminNewBox.style.display = 'flex';
+        } else {
+          alert(data.error || 'No se pudo generar la clave Garmin');
+        }
+      } catch (err) {
+        alert('Error generando clave Garmin: ' + err.message);
+      } finally {
+        garminGenBtn.disabled = false;
+        garminGenBtn.innerText = 'Generar clave Garmin';
+      }
+    });
+  }
+
+  if (garminCopyBtn && garminNewVal) {
+    garminCopyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(garminNewVal.innerText.trim());
+        garminCopyBtn.innerText = '✓ Copiada';
+        setTimeout(() => {
+          garminCopyBtn.innerText = 'Copiar clave';
+        }, 1500);
+      } catch {
+        alert('Copia manualmente la clave mostrada.');
+      }
+    });
+  }
+
+  if (garminRevokeBtn) {
+    garminRevokeBtn.addEventListener('click', async () => {
+      if (!confirm('¿Revocar la clave actual del Garmin Edge 1040? Dejará de sincronizar hasta que generes una nueva.')) {
+        return;
+      }
+      try {
+        const res = await apiFetch('/api/auth/garmin-key', { method: 'DELETE' });
+        const data = await res.json();
+        if (data.success && data.user) {
+          currentUser = data.user;
+          updateUserUI();
+          if (garminNewBox) garminNewBox.style.display = 'none';
+          if (garminNewVal) garminNewVal.innerText = '';
+        }
+      } catch (err) {
+        alert('Error revocando clave Garmin: ' + err.message);
+      }
+    });
+  }
+
+  // Cerrar sesión: limpiar token, estado privado en memoria y volver al login
+  const logoutBtn = document.getElementById('logout-btn');
+  if (logoutBtn) {
+    logoutBtn.addEventListener('click', () => {
+      setAuthSession(null, null);
+      clearPrivateClientState();
+      showAuthScreen(true);
+    });
+  }
+
+  // Verificación estricta de sesión existente (SIN auto-login)
+  const existingToken = getAuthToken();
+  if (existingToken) {
+    try {
+      const res = await apiFetch('/api/auth/me');
+      const data = await res.json();
+      if (data.success && data.user) {
+        currentUser = data.user;
+        updateUserUI();
+        showAuthScreen(false);
+        const oauthStatus = new URLSearchParams(window.location.search).get('intervals_oauth');
+        if (oauthStatus) {
+          const cleanUrl = `${window.location.pathname}${window.location.hash || ''}`;
+          window.history.replaceState({}, '', cleanUrl);
+          switchTab('profile');
+          const fb = document.getElementById('intervals-feedback-msg');
+          if (oauthStatus === 'connected') {
+            if (fb) {
+              fb.style.color = '#10b981';
+              fb.innerText = '✓ Cuenta de Intervals.icu conectada. Sincronizando rutas…';
+            }
+            loadAllUserData().then(() => runIntervalsSync({ daysBack: 30, silent: false }));
+          } else {
+            if (fb) {
+              fb.style.color = '#ef4444';
+              fb.innerText =
+                oauthStatus === 'cancelled'
+                  ? 'Autorización cancelada en Intervals.icu.'
+                  : 'No se pudo completar la conexión OAuth2 con Intervals.icu.';
+            }
+            loadAllUserData();
+          }
+          return;
+        }
+        switchTab('activities');
+        loadAllUserData();
+        return;
+      }
+    } catch {
+      // Token inválido o expirado
+    }
+    setAuthSession(null, null);
+  }
+
+  clearPrivateClientState();
+  showAuthScreen(true);
+}
+document.addEventListener('DOMContentLoaded', () => {
+  applyTheme(localStorage.getItem('route3d_theme') || 'light');
+
+  const themeBtn = document.getElementById('theme-toggle-btn');
+  if (themeBtn) {
+    themeBtn.addEventListener('click', () => {
+      const current = document.documentElement.getAttribute('data-theme');
+      applyTheme(current === 'dark' ? 'light' : 'dark');
+    });
+  }
+
+  initMap();
+
+  const logoBtn = document.getElementById('logo-home-btn');
+  if (logoBtn) {
+    logoBtn.addEventListener('click', () => switchTab('activities'));
+  }
+
+  document.querySelectorAll('.nav-tab').forEach((tab) => {
+    tab.addEventListener('click', () => switchTab(tab.dataset.tab));
   });
+
+  const sportChips = document.querySelectorAll('#sport-filters .filter-chip');
+  sportChips.forEach((chip) => {
+    chip.addEventListener('click', () => {
+      sportChips.forEach((c) => c.classList.remove('active'));
+      chip.classList.add('active');
+      activeSportFilter = chip.dataset.type;
+      loadActivities();
+    });
+  });
+
+  const gearCatChips = document.querySelectorAll('#gear-category-filters .filter-chip');
+  gearCatChips.forEach((chip) => {
+    chip.addEventListener('click', () => {
+      gearCatChips.forEach((c) => c.classList.remove('active'));
+      chip.classList.add('active');
+      activeGearCategoryFilter = chip.dataset.category;
+      renderGearCards();
+    });
+  });
+
+  const gearFilterSelect = document.getElementById('activity-gear-filter');
+  if (gearFilterSelect) {
+    gearFilterSelect.addEventListener('change', (e) => {
+      activeGearFilter = e.target.value;
+      loadActivities();
+    });
+  }
+
+  const dateFromInput = document.getElementById('activity-date-from');
+  const dateToInput = document.getElementById('activity-date-to');
+  const clearDateRangeBtn = document.getElementById('clear-date-range-btn');
+
+  const syncDateFilter = () => {
+    activeDateFrom = dateFromInput?.value || '';
+    activeDateTo = dateToInput?.value || '';
+    if (clearDateRangeBtn) {
+      clearDateRangeBtn.style.display = activeDateFrom || activeDateTo ? 'inline-flex' : 'none';
+    }
+    loadActivities();
+  };
+
+  if (dateFromInput) dateFromInput.addEventListener('change', syncDateFilter);
+  if (dateToInput) dateToInput.addEventListener('change', syncDateFilter);
+  if (clearDateRangeBtn) {
+    clearDateRangeBtn.addEventListener('click', () => {
+      if (dateFromInput) dateFromInput.value = '';
+      if (dateToInput) dateToInput.value = '';
+      syncDateFilter();
+    });
+  }
+
+  const actGearSelect = document.getElementById('act-gear-select');
+  const actGearInput = document.getElementById('act-gear');
+  if (actGearSelect && actGearInput) {
+    actGearSelect.addEventListener('change', () => {
+      actGearInput.style.display = actGearSelect.value === '__custom__' ? 'block' : 'none';
+      if (actGearSelect.value === '__custom__') actGearInput.focus();
+    });
+  }
+
+  const actTypeSelect = document.getElementById('act-type');
+  if (actTypeSelect) {
+    actTypeSelect.addEventListener('change', () => {
+      selectRecommendedGearForSport(actTypeSelect.value, actGearSelect, actGearInput);
+    });
+  }
+
+  const editGearSelect = document.getElementById('edit-gear-select');
+  const editGearInput = document.getElementById('edit-gear');
+  if (editGearSelect && editGearInput) {
+    editGearSelect.addEventListener('change', () => {
+      editGearInput.style.display = editGearSelect.value === '__custom__' ? 'block' : 'none';
+      if (editGearSelect.value === '__custom__') editGearInput.focus();
+    });
+  }
+
+  const searchInput = document.getElementById('activity-search');
+  if (searchInput) {
+    let debounceTimer;
+    searchInput.addEventListener('input', (e) => {
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        searchQuery = e.target.value.trim();
+        loadActivities();
+      }, 250);
+    });
+  }
+
+  const sortSelect = document.getElementById('activity-sort');
+  if (sortSelect) {
+    sortSelect.addEventListener('change', (e) => {
+      currentSort = e.target.value;
+      loadActivities();
+    });
+  }
+
+  const playBtn = document.getElementById('play-btn');
+  if (playBtn) playBtn.addEventListener('click', togglePlayback);
+
+  const toggle3DBtn = document.getElementById('toggle-3d-btn');
+  if (toggle3DBtn) {
+    toggle3DBtn.addEventListener('click', () => set3DMode(!is3DMode));
+  }
+
+  const mapBackBtn = document.getElementById('map-back-btn');
+  if (mapBackBtn) {
+    mapBackBtn.addEventListener('click', () => switchTab('activities'));
+  }
+
+  const resetCamBtn = document.getElementById('reset-cam-btn');
+  if (resetCamBtn) {
+    resetCamBtn.addEventListener('click', () => {
+      fitViewerMapToCurrentRoute({ duration: 800 });
+    });
+  }
+
+  const timeline = document.getElementById('timeline');
+  if (timeline) {
+    timeline.addEventListener('input', (e) => {
+      if (routeDistanceKm <= 0) return;
+      currentDistanceKm = (parseFloat(e.target.value) / 100) * routeDistanceKm;
+      isPlaying = false;
+      setPlayButtonState(false);
+      if (animationFrame) cancelAnimationFrame(animationFrame);
+      updateCameraAndHUD();
+    });
+  }
+
+  const speedSelector = document.getElementById('speed-selector');
+  if (speedSelector) {
+    speedSelector.addEventListener('change', (e) => {
+      speedMultiplier = parseFloat(e.target.value);
+    });
+  }
+
+  // Cerrar modales con Escape
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const uploadModal = document.getElementById('upload-modal');
+      const editModal = document.getElementById('edit-modal');
+      const gearModal = document.getElementById('gear-modal');
+      const maintModal = document.getElementById('maintenance-modal');
+      const releaseModal = document.getElementById('release-notes-modal');
+      const importModal = document.getElementById('import-history-modal');
+      const garminSyncModal = document.getElementById('garmin-sync-modal');
+      if (uploadModal) uploadModal.style.display = 'none';
+      if (editModal) editModal.style.display = 'none';
+      if (gearModal) gearModal.style.display = 'none';
+      if (maintModal) maintModal.style.display = 'none';
+      if (importModal) importModal.style.display = 'none';
+      if (garminSyncModal) garminSyncModal.style.display = 'none';
+      if (releaseModal && releaseModal.style.display !== 'none') closeReleaseNotesModal();
+    }
+  });
+
+  setupElevationCanvasHover();
+  setupUploadModal();
+  setupImportHistoryModal();
+  setupGarminFolderSyncModal();
+  setupEditModal();
+  setupGearModal();
+  setupMaintenanceModal();
+  setupSegmentCreator();
+  setupSegmentsZone();
+  setupRoutePlanner();
+  setupCyclingLab();
+  setupReleaseNotesModal();
+
+  checkBackendHealth();
+  initAuthAndProfile();
+});
+q
